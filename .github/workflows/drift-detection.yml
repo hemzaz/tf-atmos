@@ -14,7 +14,8 @@
 # history, remediation workflows and dependency-ordered applies.
 #
 # Required configuration: vars.AWS_PLAN_ROLE_ARN (any non-empty value marks AWS
-# as configured), optional vars.AWS_REGION. Each stack is planned with its own
+# as configured). The identity signs in through each stack's own region (the derive step's
+# region output; EU stacks stay in an EU region). Each stack is planned with its own
 # aws-iam-role/ci-plan role (workflows/scripts/common/ci-apply-role-arn.py --kind plan),
 # which the plan step assumes through Atmos auth (ATMOS_PROFILE=github,
 # ATMOS_IDENTITY=ci, ATMOS_CI_ROLE_ARN from the derive step; profiles/github/atmos.yaml).
@@ -167,7 +168,7 @@ jobs:
           ATMOS_PROFILE: github
           ATMOS_IDENTITY: ci
           ATMOS_CI_ROLE_ARN: ${{ steps.role.outputs.arn }}
-          ATMOS_CI_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+          ATMOS_CI_REGION: ${{ steps.role.outputs.region }}
         run: |
           set -uo pipefail
           components="$COMPONENTS"

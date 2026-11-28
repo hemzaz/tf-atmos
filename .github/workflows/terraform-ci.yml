@@ -1,6 +1,7 @@
 # Pull request / merge queue checks with Atmos Native CI.
 # Required configuration:
-#   vars.AWS_REGION          region for the CI identity's STS call (defaults to us-east-1)
+#   The CI identity signs in through each stack's own region (the derive step's region output), so an
+#   EU stack's STS call and its CloudTrail record stay in an EU region; there is no AWS_REGION variable.
 #   vars.AWS_PLAN_ROLE_ARN   any non-empty value marks AWS as configured (plan jobs are
 #                            skipped while it is unset). Each plan assumes its own stack's
 #                            aws-iam-role/ci-plan role, derived by workflows/scripts/common/ci-apply-role-arn.py
@@ -810,7 +811,7 @@ jobs:
           ATMOS_PROFILE: github
           ATMOS_IDENTITY: ci
           ATMOS_CI_ROLE_ARN: ${{ steps.role.outputs.arn }}
-          ATMOS_CI_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+          ATMOS_CI_REGION: ${{ steps.role.outputs.region }}
         run: atmos terraform plan "$COMPONENT" -s "$STACK" -- -lock=false
       - name: Comment plan summary on the PR
         if: always() && github.event_name == 'pull_request' && steps.plan.outputs.summary != ''

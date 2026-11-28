@@ -12,7 +12,8 @@
 # ATMOS_CI_ROLE_ARN from the derive step; profiles/github/atmos.yaml), not
 # aws-actions/configure-aws-credentials. The scripts read the state bucket (management account) only through
 # the stack's read-only backend role (workflows/scripts/common/state-read-role.sh).
-# Optional: vars.AWS_REGION.
+# The identity signs in through the stack's own region (the derive step's region output), so an EU
+# stack's STS call and CloudTrail record stay in an EU region.
 name: Disaster recovery
 # AWS-dependent jobs are skipped (not failed) until vars.AWS_PLAN_ROLE_ARN is set:
 # there is no AWS account yet, and that variable marks AWS as configured.
@@ -85,5 +86,5 @@ jobs:
           ATMOS_PROFILE: github
           ATMOS_IDENTITY: ci
           ATMOS_CI_ROLE_ARN: ${{ steps.role.outputs.arn }}
-          ATMOS_CI_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+          ATMOS_CI_REGION: ${{ steps.role.outputs.region }}
         run: atmos workflow "$ACTION" -f disaster-recovery --identity "$ATMOS_IDENTITY"

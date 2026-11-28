@@ -19,7 +19,8 @@ AUTH_KEYS = {"ATMOS_PROFILE", "ATMOS_IDENTITY", "ATMOS_CI_ROLE_ARN", "ATMOS_CI_R
 TOKEN_KEY = re.compile(r"(?i)token|secret|passw|^gh_|^github_|_pat$|^pat_")
 TOKEN_VALUE = re.compile(r"\$\{\{\s*(github\.token|secrets\.)")
 ARN = "${{ steps.role.outputs.arn }}"
-REGION = "${{ vars.AWS_REGION || 'us-east-1' }}"
+# The stack's own region from the derive step (ci-apply-role-arn.py): never vars, never a literal.
+REGION = "${{ steps.role.outputs.region }}"
 ATMOS_CALL = re.compile(r"\batmos (terraform|workflow)\b")
 ASSIGNED = re.compile(r"\b(ATMOS_CI_ROLE_ARN|ATMOS_PROFILE|ATMOS_IDENTITY|ATMOS_CI_GITHUB_TOKEN|GITHUB_TOKEN|GH_TOKEN)=")
 # workflow file -> (job, the signed-in step's name, that step's exact own env keys)
@@ -99,8 +100,8 @@ def problems(text: str, workflow: str) -> list:
     for where, body in (("step", target), ("job head", head), ("workflow head", workflow_head)):
         if TOKEN_VALUE.search(body):
             errs.append(f"{where} uses ${{{{ github.token }}}} or ${{{{ secrets.* }}}}")
-    if re.search(r"GITHUB_ENV", job_text):
-        errs.append("the job touches $GITHUB_ENV (a later step would inherit what it writes)")
+    if re.search(r"GITHUB_(ENV|PATH)", job_text):
+        errs.append("the job touches $GITHUB_ENV or $GITHUB_PATH (a later step would inherit what it writes)")
     if ASSIGNED.search(job_text):
         errs.append(f"run text assigns an auth key or token: {ASSIGNED.search(job_text).group(0)}")
     # The slicer reads block-style YAML only: refuse what it cannot read.
@@ -200,6 +201,10 @@ class CiAuthWorkflowTest(unittest.TestCase):
         self.each(lambda t, n: edit_job(t, n, lambda j: j.replace(
             "--kind plan\n", "--kind plan\n          echo \"GITHUB_TOKEN=x\" >> \"$GITHUB_ENV\"\n", 1)), "GITHUB_ENV")
 
+    def test_negative_github_path_write(self):
+        self.each(lambda t, n: edit_job(t, n, lambda j: j.replace(
+            "--kind plan\n", "--kind plan\n          echo /tmp/bin >> \"$GITHUB_PATH\"\n", 1)), "GITHUB_PATH")
+
     def test_negative_inline_assignment_in_run_text(self):
         for prefix in ("GITHUB_TOKEN=x ", "ATMOS_CI_ROLE_ARN=arn:aws:iam::1:role/x ", "ATMOS_IDENTITY=other ",
                        "export ATMOS_PROFILE=fnx-sso; "):
@@ -212,9 +217,10 @@ class CiAuthWorkflowTest(unittest.TestCase):
             self.each(lambda t, n: t.replace(f"ATMOS_CI_ROLE_ARN: {ARN}", f"ATMOS_CI_ROLE_ARN: {bad}", 1),
                       "ATMOS_CI_ROLE_ARN is not")
 
-    def test_negative_region_from_a_pr_controlled_value(self):
-        self.each(lambda t, n: t.replace(f"ATMOS_CI_REGION: {REGION}", "ATMOS_CI_REGION: ${{ github.head_ref }}", 1),
-                  "ATMOS_CI_REGION is not")
+    def test_negative_region_not_from_the_derive_step(self):
+        for bad in ("${{ github.head_ref }}", "${{ vars.AWS_REGION || 'us-east-1' }}", "${{ vars.AWS_REGION }}", "eu-west-1"):
+            self.each(lambda t, n: t.replace(f"ATMOS_CI_REGION: {REGION}", f"ATMOS_CI_REGION: {bad}", 1),
+                      "ATMOS_CI_REGION is not")
 
     def test_negative_missing_auth_key_or_wrong_value(self):
         self.each(lambda t, n: t.replace("          ATMOS_IDENTITY: ci\n", "", 1), "missing")

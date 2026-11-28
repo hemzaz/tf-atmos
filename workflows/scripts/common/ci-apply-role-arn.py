@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print the CI role ARN of stack $STACK (and append arn=<ARN> to $GITHUB_OUTPUT when set).
+"""Print the CI role ARN and region of stack $STACK (and append arn=<ARN> and region=<region> to $GITHUB_OUTPUT when set).
 
   --kind apply (default)  terraform-cd.yml
   --kind plan             terraform-ci.yml plans, drift-detection.yml, disaster-recovery.yml
@@ -19,6 +19,8 @@ settings.environment.account_id is read from the account map
 (settings.account_map.full_account_map, stacks/orgs/fnx/_defaults.yaml), so account
 changes need no edit here; account_id() is the one lookup. check-ci-state-roles.py derives
 the backend's trusted ARNs with this module, so there is one copy of the name.
+The region is the stack's own vars.region (stack_region()), the region its resources live in: CI
+signs in through it, so an EU stack's STS AssumeRoleWithWebIdentity event stays in an EU region.
 """
 import argparse
 import json
@@ -31,6 +33,7 @@ import sys
 # null-label id it names the role with when use_fullname is true: a longer id is truncated and hashed.
 MAX_ROLE_NAME = 64
 ARN = re.compile(r"arn:aws:iam::\d{12}:role/[\w+=,.@-]{1,%d}" % MAX_ROLE_NAME)
+REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-\d")
 KINDS = ("plan", "apply")
 # kind -> the stack's aws-iam-role instance (stacks/catalog/aws-iam-role/ci.yaml)
 INSTANCES = {kind: f"aws-iam-role/ci-{kind}" for kind in KINDS}
@@ -206,6 +209,14 @@ def role_arn(ci: dict, kind: str = "apply") -> str:
     return arn
 
 
+def stack_region(ci: dict) -> str:
+    """The stack's own region, vars.region of its aws-iam-role/ci-<kind> instance: where CI signs in."""
+    region = (ci.get("vars") or {}).get("region")
+    if not isinstance(region, str) or not REGION.fullmatch(region):
+        raise ValueError(f"cannot resolve the stack's region (vars.region = {region!r})")
+    return region
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--kind", choices=KINDS, default="apply")
@@ -223,13 +234,14 @@ def main() -> int:
         return 1
     try:
         arn = role_arn(ci, kind)
+        region = stack_region(ci)
     except (KeyError, ValueError) as error:
         print(f"::error::{stack}: {error}")
         return 1
-    print(f"{stack}: {arn}")
+    print(f"{stack}: {arn}")  # scripts/check-stack-samples.sh reads the ARN after ": "
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write(f"arn={arn}\n")
+            out.write(f"arn={arn}\nregion={region}\n")
     return 0
 
 
