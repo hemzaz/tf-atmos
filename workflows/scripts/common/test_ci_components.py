@@ -188,27 +188,70 @@ class StackInstancesTest(unittest.TestCase):
         with self.assertRaisesRegex(LookupError, "Unknown stack 'nope'"):
             ci_components.stack_instances("nope", lambda *_: {})
 
-    def test_atmos_failure_is_unknown(self):
+    def test_atmos_failure_is_not_unknown(self):
         def fail(*args):
-            raise subprocess.CalledProcessError(1, ["atmos", *args])
+            raise ci_components.DescribeFailed("atmos describe stacks failed (exit 1); boom")
 
-        with self.assertRaisesRegex(LookupError, "Unknown stack 'nope'"):
+        with self.assertRaises(ci_components.DescribeFailed):
             ci_components.stack_instances("nope", fail)
 
-    def test_main_reports_unknown_stack_as_error(self):
+    def test_atmos_json_failure_carries_the_stderr_tail(self):
+        from unittest import mock
+
+        stderr = "\n".join(f"line{i}" for i in range(50)) + "\nauthentication failed for identity \"ci\""
+        done = subprocess.CompletedProcess(["atmos"], 1, stdout="", stderr=stderr)
+        with mock.patch.object(subprocess, "run", return_value=done):
+            with self.assertRaises(ci_components.DescribeFailed) as caught:
+                ci_components.atmos_json("describe", "stacks")
+        message = str(caught.exception)
+        self.assertIn("failed (exit 1); if this is an auth error", message)
+        self.assertIn('authentication failed for identity "ci"', message)
+        self.assertIn("id-token permission", message)
+        self.assertNotIn("line0\n", message)
+        self.assertNotIn("Unknown stack", message)
+
+    def test_atmos_json_success_is_unchanged(self):
+        from unittest import mock
+
+        done = subprocess.CompletedProcess(["atmos"], 0, stdout='{"a": 1}', stderr="")
+        with mock.patch.object(subprocess, "run", return_value=done):
+            self.assertEqual(ci_components.atmos_json("describe", "stacks"), {"a": 1})
+
+    def run_failing(self, side_effect, *argv):
         import contextlib
         import io
         import sys
         from unittest import mock
 
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(ci_components, "atmos_json", side_effect=subprocess.CalledProcessError(1, "atmos")), \
-                mock.patch.object(sys, "argv", ["ci-components.py", "--stack", "nope"]), \
+        with mock.patch.object(ci_components, "atmos_json", side_effect=side_effect), \
+                mock.patch.object(sys, "argv", ["ci-components.py", "--stack", "nope", *argv]), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            self.assertEqual(ci_components.main(), 1)
+            code = ci_components.main()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_main_reports_unknown_stack_as_error(self):
+        code, out, err = self.run_failing([{}])
+        self.assertEqual(code, 1)
         # stderr: callers capture stdout as the instance list.
-        self.assertEqual(out.getvalue(), "")
-        self.assertIn("::error::Unknown stack 'nope'", err.getvalue())
+        self.assertEqual(out, "")
+        self.assertIn("::error::Unknown stack 'nope'", err)
+
+    def test_main_shows_a_failed_describe_not_unknown_stack(self):
+        failure = ci_components.DescribeFailed(
+            'atmos describe stacks failed (exit 1); authentication failed for identity "ci"')
+        code, out, err = self.run_failing(failure)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn('::error::atmos describe stacks failed (exit 1); authentication failed for identity "ci"', err)
+        self.assertNotIn("Unknown stack", err)
+
+    def test_main_shows_a_failed_describe_affected(self):
+        described = {"nope": {"components": {"terraform": {"a": instance()}}}}
+        failure = ci_components.DescribeFailed("atmos describe affected failed (exit 1); bad base")
+        code, out, err = self.run_failing([described, failure], "--base", "abc")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("::error::atmos describe affected failed (exit 1); bad base", err)
 
     def test_main_reports_cycle_on_stderr(self):
         import contextlib
