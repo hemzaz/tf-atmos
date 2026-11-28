@@ -349,9 +349,8 @@ EU bucket's replication.
 | Variable | Value |
 |----------|-------|
 | `AWS_PLAN_ROLE_ARN` | the "AWS is configured" switch: unset = AWS jobs skip. Any non-empty value enables them (by convention a `ci_plan_role_arn`); no job assumes it |
-| `AWS_REGION` | optional override (default `us-east-1`) of the hosted jobs' credentials region; the in-VPC jobs (`in-vpc.yml`) always use their runner pool's `vars.region` |
 
-No role ARN is a variable. Every AWS job assumes its stack's own `aws-iam-role/ci-plan` or `ci-apply` role, in that stack's
+No role ARN or region is a variable. Every AWS job assumes its stack's own `aws-iam-role/ci-plan` or `ci-apply` role, in that stack's
 account, derived by `workflows/scripts/common/ci-apply-role-arn.py` as
 `arn:aws:iam::<settings.environment.account_id>:role/<tenant>-<settings.prefix>-<stage>-ci-<kind>` (the stack name plus `-ci-<kind>` on a stage stack; a lane stack puts the lane name in `settings.prefix`): `--kind plan`
 for PR/master plans, drift and DR checks; `--kind apply` (default) for CD. This is Cloud Posse's
@@ -359,8 +358,9 @@ per-account planner/terraform role pair (`github-oidc-role`). `settings.environm
 already comes from the account map (Account IDs, above), so a new or changed account needs no
 script change. `AWS_PROD_PLAN_ROLE_ARN` is gone; delete it from the repository.
 
-**CI auth.** The read-only workflows (`terraform-ci.yml` plan, `drift-detection.yml`,
-`disaster-recovery.yml`) sign in through Atmos auth, not `aws-actions/configure-aws-credentials`:
+**CI auth.** Every AWS workflow (`terraform-ci.yml` plan, `drift-detection.yml`,
+`disaster-recovery.yml`, `terraform-cd.yml`, `in-vpc.yml`) signs in through Atmos auth, and none uses
+`aws-actions/configure-aws-credentials`:
 the job keeps `id-token: write`, and the one step that runs `atmos terraform` (or `atmos workflow`)
 sets `ATMOS_PROFILE=github`, `ATMOS_IDENTITY=ci`, `ATMOS_CI_ROLE_ARN` (from the derive step; on
 `pull_request` that step is PR-controlled too, so the trust policy is the boundary, see the Residual
@@ -371,16 +371,23 @@ keys are never job- or workflow-level, and no `GITHUB_TOKEN` is on the plan step
 authenticate, `describe` included: a few extra STS calls, harmless. Atmos mints a fresh session per
 command and disables IMDS for the subprocess. `atmos workflow` does not pass `ATMOS_IDENTITY` to its shell steps,
 so the DR workflow also gets `--identity "$ATMOS_IDENTITY"`.
-`terraform-cd.yml` and `in-vpc.yml` still use `configure-aws-credentials` (E4e3).
+The region is the stack's own `vars.region` (the derive step's `region` output), so an EU stack signs in
+through an EU region; the one exception is `in-vpc.yml`'s `start` job, which uses its runner pool's
+`vars.region` (`inputs.region`) because `start-runner.sh` calls the aws CLI against that pool's Auto Scaling
+group (the two are equal today). The CD deploy and dispatch steps and the in-VPC `run` step also carry
+`GITHUB_TOKEN` (Atmos Native CI commit statuses), on that step only. `terraform-cd.yml` and `in-vpc.yml`
+derive the apply role (`--kind apply`); a dispatched plan uses it too, as before. `atmos workflow`
+steps (`start-runner`, the DR checks) also pass `--identity "$ATMOS_IDENTITY"`.
 
 **First live check** (after the first deploy; nothing has run these jobs yet), in this order, stopping at
 the first failure: (1) a `drift-detection.yml` `workflow_dispatch` of one dev stack (or the DR
-`dr-status` dispatch), which already signs in through Atmos auth, (2) a PR plan of a dev component,
-(3) a CD run (the `terraform-cd.yml` plan dispatch joins as step (1) once E4e3 moves it to Atmos
-auth; until then it still uses `configure-aws-credentials` and proves nothing here). A failure at the sign-in names the role ARN Atmos tried
+`dr-status` dispatch), and a `terraform-cd.yml` `workflow_dispatch` with action `plan` of one dev
+component, both signing in through Atmos auth (the CD dispatch uses the apply role), (2) a PR plan of a
+dev component, (3) a CD run (a push to the default branch). A failure at the sign-in names the role ARN Atmos tried
 (`Missing 'assume_role'` means `ATMOS_CI_ROLE_ARN` was empty). Humans can always apply through SSO
 (`atmos login`); bootstrap never uses `ci`. Roll back by reverting the PR: the trust is identical,
-so no AWS change is needed.
+so no AWS change is needed. CD and the in-VPC runners roll back the same way: revert the PR that moved
+them (E4e3b) to restore `configure-aws-credentials`, with the same roles and no AWS change.
 
 ## Adding a stack
 
@@ -415,7 +422,7 @@ prints the edit to make). Still by hand:
 
 Humans sign in through IAM Identity Center with Atmos auth (`atmos.yaml` `auth`, Cloud Posse's
 Evolution 4). CI never does: it signs in with its OIDC token through the `github` profile
-(`ATMOS_PROFILE=github`, the `ci` identity; see Repository variables), never an Identity Center profile.
+(`ATMOS_PROFILE=github`, the `ci` identity; see CI auth under Repository variables), never an Identity Center profile.
 
 1. Once per machine, pick your group's profile (`profiles/<role>/atmos.yaml`: `managers`,
    `devops` or `developers`; each sets only a default identity):
