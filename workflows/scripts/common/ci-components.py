@@ -30,7 +30,7 @@ group lives in (the instance's vars.region: in-vpc.yml starts it there, never in
 a repository-wide default), and the selected instances of that label, in order.
 
 Skipped instances are reported as a ::notice:: and errors as ::error:: on stderr
-(callers capture stdout). Exits 1 on an unknown stack, a dependency cycle, or
+(callers capture stdout). Exits 1 on an unknown stack, a failed `atmos describe` (its stderr is shown), a dependency cycle, or
 (--pools) a label no deployable github-runners instance registers or a pool
 without a valid vars.region.
 """
@@ -156,22 +156,39 @@ def pools(instances: dict, stack: str, selected: list[str]) -> list[dict]:
     return result
 
 
+STDERR_TAIL_LINES = 20
+
+
+class DescribeFailed(RuntimeError):
+    """An `atmos describe` command failed (it did not run to completion): not a statement about any stack."""
+
+
 def atmos_json(*args: str):
-    return json.loads(subprocess.check_output(["atmos", *args, "--process-functions=false", "--format", "json"]))
+    """The JSON an atmos command prints; stderr passes through on success, DescribeFailed carries it on failure."""
+    result = subprocess.run(
+        ["atmos", *args, "--process-functions=false", "--format", "json"], capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        tail = "\n".join((result.stderr or "").strip().splitlines()[-STDERR_TAIL_LINES:])
+        # The first line is the annotation the Actions UI shows; the stderr tail follows it.
+        raise DescribeFailed(
+            f"atmos {' '.join(args)} failed (exit {result.returncode}); if this is an auth error, "
+            f"check the job's id-token permission and the ci identity. atmos said:\n{tail}"
+        )
+    sys.stderr.write(result.stderr)
+    return json.loads(result.stdout)
 
 
 def stack_instances(stack: str, describe=None) -> dict:
     """The stack's terraform instances; LookupError when Atmos does not know the stack.
 
-    `atmos describe stacks -s <unknown>` prints {} on some Atmos versions and
-    exits non-zero on others, so both mean an unknown stack.
+    `atmos describe stacks -s <unknown>` prints {} and exits 0 (Atmos 1.233.2): only
+    that is an unknown stack. A describe that fails raises DescribeFailed, so a
+    sign-in failure is never reported as an unknown stack.
     """
-    try:
-        stacks = (describe or atmos_json)(
-            "describe", "stacks", "-s", stack, "--sections", "metadata,settings,dependencies,vars"
-        )
-    except subprocess.CalledProcessError as error:
-        raise LookupError(f"Unknown stack '{stack}' (atmos describe stacks exited {error.returncode})") from error
+    stacks = (describe or atmos_json)(
+        "describe", "stacks", "-s", stack, "--sections", "metadata,settings,dependencies,vars"
+    )
     if stack not in stacks:
         raise LookupError(f"Unknown stack '{stack}'")
     return (stacks[stack].get("components") or {}).get("terraform") or {}
@@ -190,7 +207,7 @@ def main() -> int:
 
     try:
         instances = stack_instances(args.stack)
-    except LookupError as error:
+    except (LookupError, DescribeFailed) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
     flag_errors = ci_apply_role_arn.flag_errors({args.stack: {"components": {"terraform": instances}}})
@@ -200,9 +217,14 @@ def main() -> int:
         return 1
     affected = None
     if args.base:
+        try:
+            described = atmos_json("describe", "affected", "--base", args.base, "-s", args.stack)
+        except DescribeFailed as error:
+            print(f"::error::{error}", file=sys.stderr)
+            return 1
         affected = {
             item["component"]
-            for item in atmos_json("describe", "affected", "--base", args.base, "-s", args.stack)
+            for item in described
             if item.get("stack") == args.stack and item.get("component_type") == "terraform"
         }
     runner = "in-vpc" if args.pools else args.runner
