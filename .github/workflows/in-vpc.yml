@@ -115,6 +115,17 @@ jobs:
       - id: role
         name: Resolve the stack's CI apply role
         run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind apply
+      # GDPR placement: a runner pool lives in its stack's own region, so the
+      # pool's region (inputs.region) must equal the derive step's stack region.
+      - name: Check the pool is in the stack's region
+        env:
+          POOL_REGION: ${{ inputs.region }}
+          STACK_REGION: ${{ steps.role.outputs.region }}
+        run: |
+          if [ "$POOL_REGION" != "$STACK_REGION" ]; then
+            echo "::error::runner pool region $POOL_REGION differs from stack region $STACK_REGION; the pool must live in its stack's region (GDPR placement)"
+            exit 1
+          fi
       # Pool-scoped: the region is the pool's (inputs.region, the github-runners
       # instance's vars.region), where the group lives, not the derive step's.
       - name: Start one runner (the pool's +1 start policy)

@@ -34,6 +34,12 @@ SECRETS_TOKEN = "${{ secrets.GITHUB_TOKEN }}"
 JOB_TOKEN = "${{ github.token }}"
 
 
+# terraform-cd.yml's dispatch derives the plan role for a plan and the apply role for a deploy.
+PER_ACTION = "per-action"
+ROLE_KIND_EXPR = "${{ inputs.action == 'plan' && 'plan' || 'apply' }}"
+STATE_ACCESS_EXPR = "${{ inputs.action == 'plan' && 'read' || '' }}"
+
+
 def target(step, own, kind, region=REGION, token=None):
     """step: the signed-in step's name; own: its env keys besides the four auth keys; kind: the derive
     step's --kind; region: ATMOS_CI_REGION's exact value; token: the exact GITHUB_TOKEN value it may carry."""
@@ -47,7 +53,7 @@ TARGETS = {
     ("drift-detection.yml", "detect-drift"): target("Plan (detailed exit code)", {"STACK", "COMPONENTS", "TFSTATE_ACCESS"}, "plan"),
     ("disaster-recovery.yml", "disaster-recovery"): target("Run DR workflow", set(), "plan"),
     ("terraform-cd.yml", "deploy-affected"): target("Deploy affected components", {"BASE_SHA"}, "apply", token=SECRETS_TOKEN),
-    ("terraform-cd.yml", "dispatch"): target("Run", set(), "apply", token=SECRETS_TOKEN),
+    ("terraform-cd.yml", "dispatch"): target("Run", {"TFSTATE_ACCESS"}, PER_ACTION, token=SECRETS_TOKEN),
     ("in-vpc.yml", "start"): target("Start one runner (the pool's +1 start policy)", {"ASG"}, "apply", region=POOL_REGION),
     ("in-vpc.yml", "run"): target("Run", set(), "apply", token=JOB_TOKEN),
 }
@@ -150,14 +156,23 @@ def problems(text: str, key: tuple) -> list:
     if others:
         errs.append("an auth key is on a step that does not run atmos terraform/workflow")
     # Apply jobs only (a plan job's PR-comment step legitimately holds the token, terraform-ci.yml).
-    if spec["kind"] == "apply" and [s for s in all_steps if s != signed and any(TOKEN_KEY.search(k) for k in env_keys(s, 8))]:
+    if spec["kind"] != "plan" and [s for s in all_steps if s != signed and any(TOKEN_KEY.search(k) for k in env_keys(s, 8))]:
         errs.append("a token-like env key is on a step other than the signed-in one")
     if "id-token: write" not in head:
         errs.append("job lacks id-token: write")
     kind = spec["kind"]
+    flag = '"$ROLE_KIND"' if kind == PER_ACTION else kind
     if job_text.count("ci-apply-role-arn.py") != 1 or not re.search(
-            rf"- id: role\n(?:        .*\n)*?        run: python3 workflows/scripts/common/ci-apply-role-arn\.py --kind {kind}\n", job_text):
-        errs.append(f"no single `role` step deriving the ARN with --kind {kind}")
+            rf"- id: role\n(?:        .*\n)*?        run: python3 workflows/scripts/common/ci-apply-role-arn\.py --kind {re.escape(flag)}\n", job_text):
+        errs.append(f"no single `role` step deriving the ARN with --kind {flag}")
+    if kind == PER_ACTION:
+        role_step = re.search(r"- id: role\n(?:        .*\n)*?        run: python3 [^\n]*ci-apply-role-arn[^\n]*\n", job_text)
+        if not role_step or dict(env_pairs(role_step.group(0), 8)).get("ROLE_KIND") != ROLE_KIND_EXPR:
+            errs.append(f"ROLE_KIND is not {ROLE_KIND_EXPR} on the role step")
+        if step_env.get("TFSTATE_ACCESS") != STATE_ACCESS_EXPR:
+            errs.append(f"TFSTATE_ACCESS is not {STATE_ACCESS_EXPR}: {step_env.get('TFSTATE_ACCESS')!r}")
+        if not re.search(r'if \[ "\$ACTION" = plan \]; then\n\s*atmos terraform plan [^\n]*-- -lock=false', signed):
+            errs.append("a dispatched plan does not run with -lock=false")
     # atmos workflow does not hand ATMOS_IDENTITY to its shell steps (C2): every call passes it.
     for call in re.findall(r"\batmos workflow\b[^\n]*", signed):
         if IDENTITY_FLAG not in call:
@@ -200,7 +215,7 @@ class CiAuthWorkflowTest(unittest.TestCase):
         self.assertEqual({k: v["kind"] for k, v in TARGETS.items()}, {
             ("terraform-ci.yml", "plan"): "plan", ("drift-detection.yml", "detect-drift"): "plan",
             ("disaster-recovery.yml", "disaster-recovery"): "plan", ("terraform-cd.yml", "deploy-affected"): "apply",
-            ("terraform-cd.yml", "dispatch"): "apply", ("in-vpc.yml", "start"): "apply", ("in-vpc.yml", "run"): "apply"})
+            ("terraform-cd.yml", "dispatch"): PER_ACTION, ("in-vpc.yml", "start"): "apply", ("in-vpc.yml", "run"): "apply"})
 
     def test_the_in_vpc_start_signs_in_through_the_pool_region_and_the_run_through_the_stack_region(self):
         self.assertEqual(TARGETS[("in-vpc.yml", "start")]["region"], POOL_REGION)
@@ -293,9 +308,9 @@ class CiAuthWorkflowTest(unittest.TestCase):
                   else j.replace("    steps:\n", "    env: &e\n      A: b\n    steps:\n", 1), "flow-style or aliased env")
 
     def test_negative_github_env_and_path_writes(self):
-        self.each(lambda j, k: re.sub(r"(--kind \w+\n)", r'\1          echo "GITHUB_TOKEN=x" >> "$GITHUB_ENV"\n', j, count=1),
+        self.each(lambda j, k: re.sub(r"(--kind [^\n]+\n)", r'\1          echo "GITHUB_TOKEN=x" >> "$GITHUB_ENV"\n', j, count=1),
                   "GITHUB_ENV")
-        self.each(lambda j, k: re.sub(r"(--kind \w+\n)", r'\1          echo /tmp/bin >> "$GITHUB_PATH"\n', j, count=1),
+        self.each(lambda j, k: re.sub(r"(--kind [^\n]+\n)", r'\1          echo /tmp/bin >> "$GITHUB_PATH"\n', j, count=1),
                   "GITHUB_PATH")
 
     def test_negative_inline_assignment_in_run_text(self):
@@ -329,10 +344,25 @@ class CiAuthWorkflowTest(unittest.TestCase):
 
     def test_negative_kind_mismatch_and_missing_id_token(self):
         self.each(lambda j, k: re.sub(r"--kind (plan|apply)\n", lambda m: f"--kind {'apply' if m.group(1) == 'plan' else 'plan'}\n", j,
-                                      count=1), "--kind")
+                                      count=1), "--kind", [k for k, v in TARGETS.items() if v["kind"] != PER_ACTION])
         self.each(lambda j, k: j.replace("id-token: write", "id-token: none", 1), "id-token")
         self.each(lambda j, k: j.replace("    steps:\n", "    steps:\n      - id: second\n        run: python3 workflows/scripts/common/"
                                          "ci-apply-role-arn.py --kind plan\n", 1), "single `role` step")
+
+    def test_negative_the_dispatch_role_kind_and_state_access_follow_the_action(self):
+        key = ("terraform-cd.yml", "dispatch")
+        for old, new, expect in (
+                (' --kind "$ROLE_KIND"', " --kind apply", "no single `role` step"),
+                (' --kind "$ROLE_KIND"', " --kind plan", "no single `role` step"),
+                (ROLE_KIND_EXPR, "apply", "ROLE_KIND is not"),
+                (ROLE_KIND_EXPR, "${{ inputs.action == 'deploy' && 'apply' || 'plan' }}", "ROLE_KIND is not"),
+                (STATE_ACCESS_EXPR, "", "TFSTATE_ACCESS is not"),
+                (STATE_ACCESS_EXPR, "read", "TFSTATE_ACCESS is not"),
+                ("-- -lock=false", "", "-lock=false")):
+            self.bad(key, lambda t: edit_job(t, key, lambda j: j.replace(old, new, 1)), expect)
+        # Dropping the whole ROLE_KIND env (the step then reads an unset variable) fails too.
+        self.bad(key, lambda t: edit_job(t, key, lambda j: j.replace(f"        env:\n          ROLE_KIND: {ROLE_KIND_EXPR}\n", "", 1)),
+                 "ROLE_KIND is not")
 
     def test_negative_a_broken_marker_cannot_pass(self):
         """Renaming the step, or breaking the `atmos terraform`/`atmos workflow`/deploy-component.sh text, must fail, never skip."""

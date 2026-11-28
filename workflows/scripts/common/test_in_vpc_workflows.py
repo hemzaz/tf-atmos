@@ -55,6 +55,31 @@ class InVpcWorkflowTest(unittest.TestCase):
         self.assertIn("ATMOS_CI_REGION: ${{ steps.role.outputs.region }}", job(self.in_vpc, "run"))
         self.assertNotIn("inputs.region", job(self.in_vpc, "run"))
 
+    GUARD = 'if [ "$POOL_REGION" != "$STACK_REGION" ]; then'
+
+    def test_start_refuses_a_pool_outside_the_stack_region(self):
+        """The pool must live in its stack's region (GDPR placement): the start job compares inputs.region with the
+        derive step's region before any sign-in, and fails with an ::error::."""
+        start = job(self.in_vpc, "start")
+        for fragment in ("POOL_REGION: ${{ inputs.region }}", "STACK_REGION: ${{ steps.role.outputs.region }}", self.GUARD,
+                         "::error::runner pool region $POOL_REGION differs from stack region $STACK_REGION", "(GDPR placement)"):
+            self.assertIn(fragment, start)
+        self.assertLess(start.index(self.GUARD), start.index("atmos workflow start-runner"))
+        self.assertLess(start.index("ci-apply-role-arn.py"), start.index(self.GUARD))
+
+    def test_negative_the_region_guard_cannot_be_weakened(self):
+        start = job(self.in_vpc, "start")
+        for old, new in ((self.GUARD, 'if [ "$POOL_REGION" = "$STACK_REGION" ]; then'),
+                         ("STACK_REGION: ${{ steps.role.outputs.region }}", "STACK_REGION: us-east-1"),
+                         ("            exit 1\n", "            exit 0\n")):
+            self.assertNotEqual(start.replace(old, new, 1), start)
+            self.assertFalse(self.guard_intact(start.replace(old, new, 1)), old)
+        self.assertTrue(self.guard_intact(start))
+
+    def guard_intact(self, start):
+        return (self.GUARD in start and "STACK_REGION: ${{ steps.role.outputs.region }}" in start
+                and re.search(r"then\n\s*echo \"::error::[^\n]*\n\s*exit 1\n", start) is not None)
+
     def test_start_passes_the_identity_to_the_workflow(self):
         """atmos workflow does not hand ATMOS_IDENTITY to its shell steps (start-runner.sh calls aws)."""
         self.assertIn('atmos workflow start-runner -f ci-runners --identity "$ATMOS_IDENTITY"', job(self.in_vpc, "start"))
