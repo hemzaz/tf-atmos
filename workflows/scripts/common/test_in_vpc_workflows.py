@@ -46,11 +46,18 @@ class InVpcWorkflowTest(unittest.TestCase):
         self.assertEqual(self.in_vpc.count("ci-apply-role-arn.py --kind apply"), 2)
         self.assertNotIn("--kind plan", self.in_vpc)
 
-    def test_both_jobs_use_the_pool_region(self):
-        """A us-east-2 pool's group exists only in us-east-2: never a repository-wide default region."""
+    def test_start_signs_in_through_the_pool_region_and_run_through_the_stack_region(self):
+        """start calls the aws CLI, and a us-east-2 pool's group exists only in us-east-2: its region is the pool's,
+        never a repository-wide default. run is stack-scoped: the derive step's region (an EU stack signs in in the EU)."""
         self.assertNotIn("vars.AWS_REGION", self.in_vpc)
-        for name in ("start", "run"):
-            self.assertIn("aws-region: ${{ inputs.region }}", job(self.in_vpc, name), name)
+        self.assertNotIn("aws-region:", self.in_vpc)
+        self.assertIn("ATMOS_CI_REGION: ${{ inputs.region }}", job(self.in_vpc, "start"))
+        self.assertIn("ATMOS_CI_REGION: ${{ steps.role.outputs.region }}", job(self.in_vpc, "run"))
+        self.assertNotIn("inputs.region", job(self.in_vpc, "run"))
+
+    def test_start_passes_the_identity_to_the_workflow(self):
+        """atmos workflow does not hand ATMOS_IDENTITY to its shell steps (start-runner.sh calls aws)."""
+        self.assertIn('atmos workflow start-runner -f ci-runners --identity "$ATMOS_IDENTITY"', job(self.in_vpc, "start"))
 
     def test_every_caller_passes_the_matrix_region(self):
         calls = 0
