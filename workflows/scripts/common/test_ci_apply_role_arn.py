@@ -7,6 +7,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -20,6 +21,9 @@ _spec.loader.exec_module(ci_apply_role_arn)
 LABEL_ORDER = ["tenant", "environment", "stage", "name", "attributes"]
 
 
+REGIONS = {"ue1": "us-east-1", "ue2": "us-east-2", "ew1": "eu-west-1", "ec1": "eu-central-1"}
+
+
 def ci(account="123456789012", kind="apply", stage="prod", environment="ue1", metadata=None, **overrides):
     """`atmos describe component aws-iam-role/ci-<kind>` output, as catalog/aws-iam-role/ci.yaml renders it."""
     variables = {
@@ -29,6 +33,7 @@ def ci(account="123456789012", kind="apply", stage="prod", environment="ue1", me
                     "delimiter": None, "attributes": [], "label_order": LABEL_ORDER, "label_value_case": None},
     }
     variables.update(overrides)
+    variables.setdefault("region", REGIONS.get(environment, "us-east-1"))
     return {"settings": {"environment": {"account_id": account}}, "vars": variables, "metadata": metadata or {}}
 
 
@@ -268,7 +273,31 @@ class MainTest(unittest.TestCase):
         rc, out = self.run_main(describe, "--kind", "plan")
         self.assertEqual(rc, 0)
         self.assertEqual(seen, ["aws-iam-role/ci-plan"])
-        self.assertEqual(out, "fnx-ue1-root: arn:aws:iam::123456789012:role/fnx-ue1-prod-ci-plan\n")
+        self.assertEqual(out, "fnx-ue1-root: arn:aws:iam::123456789012:role/fnx-ue1-prod-ci-plan (us-east-1)\n")
+
+    def test_github_output_carries_the_arn_and_the_stack_region(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "out")
+            with mock.patch.dict(os.environ, {"STACK": "fnx-ew1-prod", "GITHUB_OUTPUT": str(path)}), \
+                    mock.patch.object(sys, "argv", ["ci-apply-role-arn.py", "--kind", "plan"]), \
+                    mock.patch.object(ci_apply_role_arn.subprocess, "check_output",
+                                      lambda cmd: json.dumps(ci(kind="plan", environment="ew1"))), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci_apply_role_arn.main(), 0)
+            self.assertEqual(path.read_text(), "arn=arn:aws:iam::123456789012:role/fnx-ew1-prod-ci-plan\nregion=eu-west-1\n")
+
+    def test_an_unresolvable_region_fails_loudly(self):
+        for region in (None, "", "us_east_1", "Europe", 5):
+            with self.subTest(region=region):
+                bad = ci(kind="plan", region=region)
+                rc, out = self.run_main(lambda cmd: json.dumps(bad), "--kind", "plan")
+                self.assertEqual(rc, 1)
+                self.assertIn("::error::fnx-ue1-root: cannot resolve the stack's region", out)
+        gone = ci(kind="plan")
+        del gone["vars"]["region"]
+        rc, out = self.run_main(lambda cmd: json.dumps(gone), "--kind", "plan")
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot resolve the stack's region", out)
 
 
 if __name__ == "__main__":
