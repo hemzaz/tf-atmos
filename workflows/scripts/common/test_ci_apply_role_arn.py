@@ -273,7 +273,7 @@ class MainTest(unittest.TestCase):
         rc, out = self.run_main(describe, "--kind", "plan")
         self.assertEqual(rc, 0)
         self.assertEqual(seen, ["aws-iam-role/ci-plan"])
-        self.assertEqual(out, "fnx-ue1-root: arn:aws:iam::123456789012:role/fnx-ue1-prod-ci-plan (us-east-1)\n")
+        self.assertEqual(out, "fnx-ue1-root: arn:aws:iam::123456789012:role/fnx-ue1-prod-ci-plan\n")
 
     def test_github_output_carries_the_arn_and_the_stack_region(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -238,7 +238,7 @@ def main() -> int:
     except (KeyError, ValueError) as error:
         print(f"::error::{stack}: {error}")
         return 1
-    print(f"{stack}: {arn} ({region})")
+    print(f"{stack}: {arn}")  # scripts/check-stack-samples.sh reads the ARN after ": "
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
             out.write(f"arn={arn}\nregion={region}\n")
