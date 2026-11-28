@@ -35,11 +35,12 @@
 # AWS auth (Atmos auth, no aws-actions/configure-aws-credentials): the plan step
 # sets ATMOS_PROFILE=github and ATMOS_IDENTITY=ci (profiles/github/atmos.yaml:
 # the job's OIDC token, so the job keeps `id-token: write`, becomes the stack's
-# plan role) and ATMOS_CI_ROLE_ARN from the derive step's output, never from a
-# PR-controlled value. They are step-level only: the derive and describe steps
-# never load the profile. An identity makes every `atmos` call in its step
-# authenticate (a few extra STS calls, harmless), and Atmos disables IMDS for
-# the subprocess. test_ci_auth_workflows.py pins all of this.
+# plan role) and ATMOS_CI_ROLE_ARN from the derive step (on pull_request that
+# step is PR-controlled too; the trust policy is the boundary, see Residual
+# risk). They are step-level only: the derive and describe steps never load the
+# profile. An identity makes every `atmos` call in its step authenticate (a few
+# extra STS calls, harmless), and Atmos disables IMDS for the subprocess.
+# test_ci_auth_workflows.py pins all of this.
 #
 # The plan runs PR-controlled code (providers, external data sources), and
 # Terraform inherits the plan step's environment, so a token there

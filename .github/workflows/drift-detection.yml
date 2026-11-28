@@ -132,22 +132,37 @@ jobs:
         env:
           STACK: ${{ matrix.stack }}
         run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind plan
+      # The instances to plan (ci-components.py), listed WITHOUT the identity:
+      # its `atmos describe` calls run with --process-functions=false and need
+      # no AWS, and ci-components.py maps every describe failure to "Unknown
+      # stack", so a sign-in failure inside it would be misreported as that.
+      # The list reaches the plan step as a step output (no auth env here).
+      - id: components
+        name: List the stack's instances
+        shell: bash
+        env:
+          STACK: ${{ matrix.stack }}
+        run: |
+          components="$(python3 workflows/scripts/common/ci-components.py --stack "$STACK")" || exit 1
+          {
+            echo "list<<EOF_COMPONENTS"
+            echo "$components"
+            echo "EOF_COMPONENTS"
+          } >> "$GITHUB_OUTPUT"
       # A READ-only state role (stacks/orgs/fnx/_defaults.yaml: the prod one
       # for prod stacks), hence -lock=false: it cannot write a .tflock object.
-      # One plan per instance (ci-components.py) instead of a stack-wide
+      # One plan per instance (the list above) instead of a stack-wide
       # `plan -s`, which cannot skip the actions_enabled: false instances.
       # Every instance is planned (keep going) and sorted into clean, drifted
       # (its planfile's JSON changes something) or failed. The step records the
       # result for the issues job and fails only if a plan failed.
       # The four ATMOS_* keys sign this step in through Atmos auth (the `github`
-      # profile's `ci` identity, on this step only). An identity makes every
-      # atmos call in the step authenticate, the ci-components.py describes
-      # included (a few extra STS calls, harmless); it is not split out because
-      # the loop and the describes share one step.
+      # profile's `ci` identity, on this step only).
       - name: Plan (detailed exit code)
         shell: bash
         env:
           STACK: ${{ matrix.stack }}
+          COMPONENTS: ${{ steps.components.outputs.list }}
           TFSTATE_ACCESS: read
           ATMOS_PROFILE: github
           ATMOS_IDENTITY: ci
@@ -155,7 +170,7 @@ jobs:
           ATMOS_CI_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
         run: |
           set -uo pipefail
-          components="$(python3 workflows/scripts/common/ci-components.py --stack "$STACK")" || exit 1
+          components="$COMPONENTS"
           mkdir -p drift-logs
           clean=() drifted=() failed=() n=0
           while IFS= read -r component; do

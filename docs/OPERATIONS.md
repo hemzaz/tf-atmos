@@ -362,8 +362,9 @@ script change. `AWS_PROD_PLAN_ROLE_ARN` is gone; delete it from the repository.
 **CI auth.** The read-only workflows (`terraform-ci.yml` plan, `drift-detection.yml`,
 `disaster-recovery.yml`) sign in through Atmos auth, not `aws-actions/configure-aws-credentials`:
 the job keeps `id-token: write`, and the one step that runs `atmos terraform` (or `atmos workflow`)
-sets `ATMOS_PROFILE=github`, `ATMOS_IDENTITY=ci`, `ATMOS_CI_ROLE_ARN` (the derive step's output, never a
-PR-controlled value) and `ATMOS_CI_REGION`. `profiles/github/atmos.yaml` turns the job's OIDC token into
+sets `ATMOS_PROFILE=github`, `ATMOS_IDENTITY=ci`, `ATMOS_CI_ROLE_ARN` (from the derive step; on
+`pull_request` that step is PR-controlled too, so the trust policy is the boundary, see the Residual
+risk in `terraform-ci.yml`) and `ATMOS_CI_REGION`. `profiles/github/atmos.yaml` turns the job's OIDC token into
 that role (`github/oidc`, then `aws/assume-role`); the roles and their trust are unchanged. The four
 keys are never job- or workflow-level, and no `GITHUB_TOKEN` is on the plan step
 (`test_ci_auth_workflows.py` pins both). An identity makes every `atmos` call in its step
@@ -373,8 +374,10 @@ so the DR workflow also gets `--identity "$ATMOS_IDENTITY"`.
 `terraform-cd.yml` and `in-vpc.yml` still use `configure-aws-credentials` (E4e3).
 
 **First live check** (after the first deploy; nothing has run these jobs yet), in this order, stopping at
-the first failure: (1) a dispatched `plan` of one dev component (`terraform-cd.yml`, action `plan`),
-(2) a PR plan of that component, (3) a CD run. A failure at the sign-in names the role ARN Atmos tried
+the first failure: (1) a `drift-detection.yml` `workflow_dispatch` of one dev stack (or the DR
+`dr-status` dispatch), which already signs in through Atmos auth, (2) a PR plan of a dev component,
+(3) a CD run (the `terraform-cd.yml` plan dispatch joins as step (1) once E4e3 moves it to Atmos
+auth; until then it still uses `configure-aws-credentials` and proves nothing here). A failure at the sign-in names the role ARN Atmos tried
 (`Missing 'assume_role'` means `ATMOS_CI_ROLE_ARN` was empty). Humans can always apply through SSO
 (`atmos login`); bootstrap never uses `ci`. Roll back by reverting the PR: the trust is identical,
 so no AWS change is needed.
