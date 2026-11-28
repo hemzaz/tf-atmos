@@ -169,7 +169,8 @@ def atmos_json(*args: str):
         ["atmos", *args, "--process-functions=false", "--format", "json"], capture_output=True, text=True
     )
     if result.returncode != 0:
-        tail = "\n".join((result.stderr or "").strip().splitlines()[-STDERR_TAIL_LINES:])
+        # Indented, so a stderr line starting with `::` (::add-mask::, ::stop-commands::) is not a workflow command.
+        tail = "\n".join(f"  {line}" for line in (result.stderr or "").strip().splitlines()[-STDERR_TAIL_LINES:])
         # The first line is the annotation the Actions UI shows; the stderr tail follows it.
         raise DescribeFailed(
             f"atmos {' '.join(args)} failed (exit {result.returncode}); if this is an auth error, "

@@ -210,12 +210,27 @@ class StackInstancesTest(unittest.TestCase):
         self.assertNotIn("line0\n", message)
         self.assertNotIn("Unknown stack", message)
 
-    def test_atmos_json_success_is_unchanged(self):
+    def test_atmos_json_failure_indents_workflow_commands_in_the_tail(self):
         from unittest import mock
 
-        done = subprocess.CompletedProcess(["atmos"], 0, stdout='{"a": 1}', stderr="")
+        done = subprocess.CompletedProcess(["atmos"], 1, stdout="", stderr="ok\n::stop-commands::x")
         with mock.patch.object(subprocess, "run", return_value=done):
+            with self.assertRaises(ci_components.DescribeFailed) as caught:
+                ci_components.atmos_json("describe", "stacks")
+        lines = str(caught.exception).splitlines()
+        self.assertIn("  ::stop-commands::x", lines)
+        self.assertFalse([line for line in lines if line.startswith("::")])
+
+    def test_atmos_json_success_is_unchanged(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        done = subprocess.CompletedProcess(["atmos"], 0, stdout='{"a": 1}', stderr="::notice::hi\n")
+        err = io.StringIO()
+        with mock.patch.object(subprocess, "run", return_value=done), contextlib.redirect_stderr(err):
             self.assertEqual(ci_components.atmos_json("describe", "stacks"), {"a": 1})
+        self.assertEqual(err.getvalue(), "::notice::hi\n")
 
     def run_failing(self, side_effect, *argv):
         import contextlib

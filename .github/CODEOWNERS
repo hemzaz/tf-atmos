@@ -14,6 +14,7 @@
 /stacks/catalog/aws-iam-role/     @hemzaz
 /components/terraform/aws-github-oidc-provider/ @hemzaz
 /stacks/catalog/aws-github-oidc-provider/ @hemzaz
+/profiles/                        @hemzaz
 
 # The state backend: bucket, KMS key and the state access roles.
 /components/terraform/backend/    @hemzaz
