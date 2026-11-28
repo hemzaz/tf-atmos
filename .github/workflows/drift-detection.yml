@@ -135,8 +135,8 @@ jobs:
         run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind plan
       # The instances to plan (ci-components.py), listed WITHOUT the identity:
       # its `atmos describe` calls run with --process-functions=false and need
-      # no AWS, and ci-components.py maps every describe failure to "Unknown
-      # stack", so a sign-in failure inside it would be misreported as that.
+      # no AWS, so skipping the sign-in here saves STS calls. (ci-components.py
+      # reports a failed describe as its own error, not as "Unknown stack".)
       # The list reaches the plan step as a step output (no auth env here).
       - id: components
         name: List the stack's instances
