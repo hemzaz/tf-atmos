@@ -374,20 +374,24 @@ so the DR workflow also gets `--identity "$ATMOS_IDENTITY"`.
 The region is the stack's own `vars.region` (the derive step's `region` output), so an EU stack signs in
 through an EU region; the one exception is `in-vpc.yml`'s `start` job, which uses its runner pool's
 `vars.region` (`inputs.region`) because `start-runner.sh` calls the aws CLI against that pool's Auto Scaling
-group (the two are equal today). The CD deploy and dispatch steps and the in-VPC `run` step also carry
+group; the job fails with an `::error::` if the pool's region differs from the stack's (the pool must live in
+its stack's region, GDPR placement). The CD deploy and dispatch steps and the in-VPC `run` step also carry
 `GITHUB_TOKEN` (Atmos Native CI commit statuses), on that step only. `terraform-cd.yml` and `in-vpc.yml`
-derive the apply role (`--kind apply`); a dispatched plan uses it too, as before. `atmos workflow`
+derive the apply role (`--kind apply`); a dispatched `plan` derives the read-only plan role (`--kind plan`,
+which trusts the default branch's sub), reads state with `TFSTATE_ACCESS=read` and plans with `-lock=false`,
+as `terraform-ci.yml` does. `atmos workflow`
 steps (`start-runner`, the DR checks) also pass `--identity "$ATMOS_IDENTITY"`.
 
 **First live check** (after the first deploy; nothing has run these jobs yet), in this order, stopping at
 the first failure: (1) a `drift-detection.yml` `workflow_dispatch` of one dev stack (or the DR
 `dr-status` dispatch), and a `terraform-cd.yml` `workflow_dispatch` with action `plan` of one dev
-component, both signing in through Atmos auth (the CD dispatch uses the apply role), (2) a PR plan of a
+component, both signing in through Atmos auth (the CD dispatch plan uses the plan role), (2) a PR plan of a
 dev component, (3) a CD run (a push to the default branch). A failure at the sign-in names the role ARN Atmos tried
 (`Missing 'assume_role'` means `ATMOS_CI_ROLE_ARN` was empty). Humans can always apply through SSO
 (`atmos login`); bootstrap never uses `ci`. Roll back by reverting the PR: the trust is identical,
 so no AWS change is needed. CD and the in-VPC runners roll back the same way: revert the PR that moved
-them (E4e3b) to restore `configure-aws-credentials`, with the same roles and no AWS change.
+them (E4e3b) to restore `configure-aws-credentials`, with the same roles and no AWS change; reverting E4e also gives up
+signing EU stacks in through EU regions (GDPR placement), as `configure-aws-credentials` used one repository-wide region.
 
 ## Adding a stack
 

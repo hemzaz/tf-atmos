@@ -48,7 +48,8 @@
 #     terraform-ci.yml, drift detection, disaster-recovery) trusts sub =
 #     repo:<org>/<repo>:pull_request, plus repo:<org>/<repo>:ref:refs/heads/<default
 #     branch> (production's plan role: the default-branch sub only).
-#   - State: deploys leave TFSTATE_ACCESS unset, so the stack backend assumes its
+#   - State: a dispatched plan sets TFSTATE_ACCESS=read (its plan role is read-only);
+#     deploys leave TFSTATE_ACCESS unset, so the stack backend assumes its
 #     stage's read/write state role (dev/staging: <role_prefix>-role, prod:
 #     <role_prefix>-prod-role; settings.tfstate.role_prefix, default
 #     fnx-terraform-backend), each trusted only by that stage's
@@ -402,9 +403,14 @@ jobs:
       # any credential.
       - name: Check the stack
         run: python3 workflows/scripts/common/ci-stacks.py --check "$STACK"
+      # A dispatched plan signs in with the stack's read-only PLAN role (least
+      # privilege; it trusts the default branch's sub too), a deploy with the
+      # APPLY role.
       - id: role
-        name: Resolve the stack's CI apply role
-        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind apply
+        name: Resolve the stack's CI role (plan for a plan, apply for a deploy)
+        env:
+          ROLE_KIND: ${{ inputs.action == 'plan' && 'plan' || 'apply' }}
+        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind "$ROLE_KIND"
       - name: Validate stacks
         run: atmos validate stacks
       # Inputs are passed via env (not interpolated into the script) to avoid
@@ -414,11 +420,14 @@ jobs:
       # or unknown one is refused. The four ATMOS_* keys sign this step in through
       # Atmos auth (the `github` profile's `ci` identity, on this step only);
       # GITHUB_TOKEN is for Atmos Native CI's commit statuses, here only. A
-      # dispatched plan assumes the apply role too, as it always has.
+      # dispatched plan runs as the plan role, so it reads state through the
+      # stage's read-only role (TFSTATE_ACCESS=read) and plans with -lock=false,
+      # as terraform-ci.yml does; a deploy leaves TFSTATE_ACCESS unset.
       - name: Run
         id: run
         shell: bash
         env:
+          TFSTATE_ACCESS: ${{ inputs.action == 'plan' && 'read' || '' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ATMOS_PROFILE: github
           ATMOS_IDENTITY: ci
@@ -446,7 +455,11 @@ jobs:
           while IFS= read -r component; do
             [ -n "$component" ] || continue
             echo "Running $ACTION for $component in $STACK"
-            atmos terraform "$ACTION" "$component" -s "$STACK" </dev/null
+            if [ "$ACTION" = plan ]; then
+              atmos terraform plan "$component" -s "$STACK" -- -lock=false </dev/null
+            else
+              atmos terraform "$ACTION" "$component" -s "$STACK" </dev/null
+            fi
           done <<<"$components"
 
   # The dispatched stack's in-cluster instances (all of them, or the one
