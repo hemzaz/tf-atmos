@@ -2,8 +2,10 @@
 python3 -m unittest workflows/scripts/common/test_in_vpc_workflows.py
 
 Owner decision (#343, C3): in-VPC jobs run on the default branch only (push,
-workflow_dispatch, schedule) with the stack's master-only apply role; a pull
-request gets a ::notice:: and the CI gate accepts the skipped plan-in-vpc.
+workflow_dispatch, schedule); a pull request gets a ::notice:: and the CI gate
+accepts the skipped plan-in-vpc. Owner decision 2026-11-29: `start` assumes the
+apply role; `run` the plan role (read state, no lock) for plan and drift and the
+apply role only for deploy.
 """
 import importlib.util
 import pathlib
@@ -41,10 +43,21 @@ class InVpcWorkflowTest(unittest.TestCase):
             self.assertNotIn("pull_request", body, name)
             self.assertNotIn("merge_group", body, name)
 
-    def test_both_jobs_assume_the_apply_role(self):
+    def test_start_assumes_the_apply_role_and_run_the_role_of_its_mode(self):
         self.assertNotIn("inputs.role", self.in_vpc)
-        self.assertEqual(self.in_vpc.count("ci-apply-role-arn.py --kind apply"), 2)
-        self.assertNotIn("--kind plan", self.in_vpc)
+        self.assertIn("ci-apply-role-arn.py --kind apply", job(self.in_vpc, "start"))
+        run = job(self.in_vpc, "run")
+        self.assertEqual(run.count("ci-apply-role-arn.py"), 1)
+        self.assertIn('ci-apply-role-arn.py --kind "$ROLE_KIND"', run)
+        self.assertIn("ROLE_KIND: ${{ inputs.mode == 'deploy' && 'apply' || 'plan' }}", run)
+        self.assertIn("TFSTATE_ACCESS: ${{ inputs.mode != 'deploy' && 'read' || '' }}", run)
+
+    def test_plan_and_drift_never_lock_state_and_deploy_does_not_pass_lock_false(self):
+        run = job(self.in_vpc, "run")
+        deploy, plans = run.split("            plan|drift)\n", 1)
+        self.assertNotIn("-lock=false", deploy)
+        self.assertIn("-out=\"$planfile\" -lock=false", plans)
+        self.assertEqual("".join(l for l in self.in_vpc.splitlines() if not l.lstrip().startswith("#")).count("-lock=false"), 1)
 
     def test_start_signs_in_through_the_pool_region_and_run_through_the_stack_region(self):
         """start calls the aws CLI, and a us-east-2 pool's group exists only in us-east-2: its region is the pool's,
@@ -66,6 +79,22 @@ class InVpcWorkflowTest(unittest.TestCase):
             self.assertIn(fragment, start)
         self.assertLess(start.index(self.GUARD), start.index("atmos workflow start-runner"))
         self.assertLess(start.index("ci-apply-role-arn.py"), start.index(self.GUARD))
+
+    GUARD_STEP = "      - name: Check the pool is in the stack's region\n"
+
+    def guard_step(self):
+        start = job(self.in_vpc, "start")
+        self.assertEqual(start.count(self.GUARD_STEP), 1, "the guard step is renamed, duplicated or gone")
+        step = start.split(self.GUARD_STEP, 1)[1]
+        return step.split("\n      - ", 1)[0]
+
+    def test_the_region_guard_step_is_unconditional(self):
+        """A step-level if: or continue-on-error: would let a pool in another region start a runner."""
+        step = self.guard_step()
+        self.assertNotRegex(step, r"(?m)^\s*if:")
+        self.assertNotRegex(step, r"(?m)^\s*continue-on-error:")
+        for bad in ("        if: false\n", "        continue-on-error: true\n"):
+            self.assertRegex(bad + step, r"(?m)^\s*(if|continue-on-error):")
 
     def test_negative_the_region_guard_cannot_be_weakened(self):
         start = job(self.in_vpc, "start")

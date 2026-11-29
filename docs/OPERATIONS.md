@@ -376,10 +376,12 @@ through an EU region; the one exception is `in-vpc.yml`'s `start` job, which use
 `vars.region` (`inputs.region`) because `start-runner.sh` calls the aws CLI against that pool's Auto Scaling
 group; the job fails with an `::error::` if the pool's region differs from the stack's (the pool must live in
 its stack's region, GDPR placement). The CD deploy and dispatch steps and the in-VPC `run` step also carry
-`GITHUB_TOKEN` (Atmos Native CI commit statuses), on that step only. `terraform-cd.yml` and `in-vpc.yml`
-derive the apply role (`--kind apply`); a dispatched `plan` derives the read-only plan role (`--kind plan`,
+`GITHUB_TOKEN` (Atmos Native CI commit statuses), on that step only. `terraform-cd.yml` derives the apply role
+(`--kind apply`) for a deploy; a dispatched `plan` derives the read-only plan role (`--kind plan`,
 which trusts the default branch's sub), reads state with `TFSTATE_ACCESS=read` and plans with `-lock=false`,
-as `terraform-ci.yml` does. `atmos workflow`
+as `terraform-ci.yml` does. `in-vpc.yml` does the same per mode (owner 2026-11-29): its `run` job signs in with the
+plan role for `plan` and `drift` (`TFSTATE_ACCESS=read`, `-lock=false`) and with the apply role for `deploy`; its
+`start` job always uses the apply role (only it may run the pool's start policy). `atmos workflow`
 steps (`start-runner`, the DR checks) also pass `--identity "$ATMOS_IDENTITY"`.
 
 **First live check** (after the first deploy; nothing has run these jobs yet), in this order, stopping at
@@ -750,11 +752,12 @@ the EKS API through the `kubernetes`/`helm` providers. Every cluster's endpoint 
 - `.github/workflows/in-vpc.yml` is called once per (stack, runner label) for the plan on push to
   master (`terraform-ci.yml`), CD and dispatch (`terraform-cd.yml`, after the stack's hosted
   instances; `deployed/<stack>` moves only when both parts succeeded) and drift detection.
-- **Master only, apply role only** (owner decision): these plans refresh Helm releases, whose
-  state is in cluster Secrets, and the plan role (AmazonEKSViewPolicy, no Secrets) trusts pull
-  requests. So every in-VPC job runs on the default branch with the stack's CI apply role, which
-  trusts only master and is the cluster admin. A pull request that changes an in-cluster
-  component gets a `::notice::` (no in-VPC plan). On master they are planned by the push plan
+- **Master only; plan role for plan/drift, apply role for deploy** (owner 2026-11-29): every in-VPC
+  job runs on the default branch. The `run` job's `plan` and `drift` modes sign in with the stack's CI
+  plan role (cluster `AmazonEKSViewPolicy`, which has no Secrets access), read state through the stage's
+  read-only role and plan with `-lock=false`; `deploy` uses the CI apply role (cluster admin, read/write
+  state), as does the `start` job. The plan role also trusts pull requests, so a pull request that
+  changes an in-cluster component still gets a `::notice::` (no in-VPC plan). On master they are planned by the push plan
   (prod, like every prod plan), deployed by CD (whose log shows the plan it applies), and checked
   by drift detection; `workflow_dispatch` plans any stack's.
 - Its first job starts one runner in the label's pool by executing the pool's +1 start policy
