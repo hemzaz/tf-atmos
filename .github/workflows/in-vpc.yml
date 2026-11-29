@@ -30,9 +30,11 @@
 # workflow_dispatch or schedule on the default branch, never for a pull
 # request or the merge queue, and assume the stack's CI APPLY role, which
 # trusts only the default branch's OIDC subject and is the cluster admin.
-# The plan role trusts pull requests, so it never reads the cluster's Helm
-# release Secrets that these plans refresh; a pull request gets a ::notice::
-# from terraform-ci.yml instead of an in-VPC plan.
+# Every mode (plan, drift, deploy) uses the apply role: plans refresh Helm
+# releases whose state is in cluster Secrets; ci-plan's AmazonEKSViewPolicy
+# can't read Secrets (owner 2026-11-29). The plan role also trusts pull
+# requests, so a pull request gets a ::notice:: from terraform-ci.yml instead
+# of an in-VPC plan. (Hosted dispatched plans use the plan role: terraform-cd.yml.)
 #
 # Public repository: self-hosted runners must never run fork code. This file
 # is pull-request controlled, so the `if:` is a convenience; the guard is on
