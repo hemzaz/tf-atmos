@@ -3,9 +3,9 @@ python3 -m unittest workflows/scripts/common/test_in_vpc_workflows.py
 
 Owner decision (#343, C3): in-VPC jobs run on the default branch only (push,
 workflow_dispatch, schedule); a pull request gets a ::notice:: and the CI gate
-accepts the skipped plan-in-vpc. Owner decision 2026-11-29: `start` assumes the
-apply role; `run` the plan role (read state, no lock) for plan and drift and the
-apply role only for deploy.
+accepts the skipped plan-in-vpc. Owner decision 2026-11-29: both jobs assume the
+apply role in every mode (plans refresh Helm releases whose state is in cluster
+Secrets, which ci-plan's AmazonEKSViewPolicy can't read).
 """
 import importlib.util
 import pathlib
@@ -43,14 +43,13 @@ class InVpcWorkflowTest(unittest.TestCase):
             self.assertNotIn("pull_request", body, name)
             self.assertNotIn("merge_group", body, name)
 
-    def test_start_assumes_the_apply_role_and_run_the_role_of_its_mode(self):
+    def test_every_mode_assumes_the_apply_role(self):
+        """start and run both derive --kind apply, for plan, drift and deploy alike: no role or state-access switch by mode."""
         self.assertNotIn("inputs.role", self.in_vpc)
-        self.assertIn("ci-apply-role-arn.py --kind apply", job(self.in_vpc, "start"))
-        run = job(self.in_vpc, "run")
-        self.assertEqual(run.count("ci-apply-role-arn.py"), 1)
-        self.assertIn('ci-apply-role-arn.py --kind "$ROLE_KIND"', run)
-        self.assertIn("ROLE_KIND: ${{ inputs.mode == 'deploy' && 'apply' || 'plan' }}", run)
-        self.assertIn("TFSTATE_ACCESS: ${{ inputs.mode != 'deploy' && 'read' || '' }}", run)
+        self.assertEqual(self.in_vpc.count("ci-apply-role-arn.py --kind apply"), 2)
+        self.assertNotIn("--kind plan", self.in_vpc)
+        self.assertNotIn("ROLE_KIND", self.in_vpc)
+        self.assertNotIn("TFSTATE_ACCESS", self.in_vpc)
 
     def test_plan_and_drift_never_lock_state_and_deploy_does_not_pass_lock_false(self):
         run = job(self.in_vpc, "run")

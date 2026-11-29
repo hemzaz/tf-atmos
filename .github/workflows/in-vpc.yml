@@ -18,25 +18,23 @@
 #
 # Credentials: Atmos auth, not aws-actions/configure-aws-credentials. The one
 # step of each job that calls atmos sets ATMOS_PROFILE=github, ATMOS_IDENTITY=ci,
-# ATMOS_CI_ROLE_ARN (the derive step's arn output; `start`: --kind apply, `run`:
-# the mode's role, below) and ATMOS_CI_REGION on that step only (profiles/github/atmos.yaml); `start` passes
+# ATMOS_CI_ROLE_ARN (the derive step's arn output, --kind apply) and
+# ATMOS_CI_REGION on that step only (profiles/github/atmos.yaml); `start` passes
 # --identity "$ATMOS_IDENTITY" too, because atmos workflow does not hand the env
 # identity to its shell steps. Atmos disables IMDS for the subprocess, so
 # Terraform never falls back to the runner's instance profile. The `run` step
 # also carries GITHUB_TOKEN (Atmos Native CI statuses), on that step only.
 # test_ci_auth_workflows.py pins all of this.
 #
-# Master only; plan role for plan/drift, apply role for deploy (owner
-# 2026-11-29): both jobs run for a push, workflow_dispatch or schedule on the
-# default branch, never for a pull request or the merge queue. `start` always
-# assumes the CI APPLY role (only it may run the pool's start policy). `run`
-# assumes, by mode:
-#   plan, drift  the stack's CI PLAN role (cluster View), the stage's read-only
-#                state role (TFSTATE_ACCESS=read) and plan -lock=false;
-#   deploy       the CI APPLY role (cluster admin), read/write state, locks.
-# The plan role trusts the default branch's subject too, but also pull
-# requests, so a pull request still gets a ::notice:: from terraform-ci.yml
-# instead of an in-VPC plan (this file never runs for one).
+# Master only, apply role only (owner decision): both jobs run for a push,
+# workflow_dispatch or schedule on the default branch, never for a pull
+# request or the merge queue, and assume the stack's CI APPLY role, which
+# trusts only the default branch's OIDC subject and is the cluster admin.
+# Every mode (plan, drift, deploy) uses the apply role: plans refresh Helm
+# releases whose state is in cluster Secrets; ci-plan's AmazonEKSViewPolicy
+# can't read Secrets (owner 2026-11-29). The plan role also trusts pull
+# requests, so a pull request gets a ::notice:: from terraform-ci.yml instead
+# of an in-VPC plan. (Hosted dispatched plans use the plan role: terraform-cd.yml.)
 #
 # Public repository: self-hosted runners must never run fork code. This file
 # is pull-request controlled, so the `if:` is a convenience; the guard is on
@@ -181,18 +179,14 @@ jobs:
         with:
           name: deployed-${{ inputs.stack }}
           path: hosted-marker
-      # plan and drift sign in with the read-only PLAN role, a deploy with the APPLY role.
       - id: role
-        name: Resolve the stack's CI role (plan for plan/drift, apply for deploy)
-        env:
-          ROLE_KIND: ${{ inputs.mode == 'deploy' && 'apply' || 'plan' }}
-        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind "$ROLE_KIND"
+        name: Resolve the stack's CI apply role
+        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind apply
       # Stack-scoped: the region is the stack's (the derive step's output).
       # Inputs reach the script through env, never interpolated into it.
       - name: Run
         shell: bash
         env:
-          TFSTATE_ACCESS: ${{ inputs.mode != 'deploy' && 'read' || '' }}
           GITHUB_TOKEN: ${{ github.token }}
           ATMOS_PROFILE: github
           ATMOS_IDENTITY: ci
@@ -229,8 +223,8 @@ jobs:
               mkdir -p in-vpc-marker && echo "$GITHUB_SHA" > in-vpc-marker/sha
               ;;
             plan|drift)
-              # Read-only: the plan role and the read-only state role (no state
-              # lock, as the hosted plans).
+              # Read-only by intent: no state lock (as the hosted plans), though
+              # the apply role's state role could take one.
               mkdir -p drift-logs
               clean=() drifted=() failed=() n=0
               while IFS= read -r component; do

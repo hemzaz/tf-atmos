@@ -38,11 +38,7 @@ JOB_TOKEN = "${{ github.token }}"
 PER_ACTION = "per-action"
 ROLE_KIND_EXPR = "${{ inputs.action == 'plan' && 'plan' || 'apply' }}"
 STATE_ACCESS_EXPR = "${{ inputs.action == 'plan' && 'read' || '' }}"
-# in-vpc.yml's run derives the plan role for plan and drift, the apply role only for deploy (owner 2026-11-29).
-PER_MODE = "per-mode"
-MODE_ROLE_KIND_EXPR = "${{ inputs.mode == 'deploy' && 'apply' || 'plan' }}"
-MODE_STATE_ACCESS_EXPR = "${{ inputs.mode != 'deploy' && 'read' || '' }}"
-PER_KINDS = {PER_ACTION: (ROLE_KIND_EXPR, STATE_ACCESS_EXPR), PER_MODE: (MODE_ROLE_KIND_EXPR, MODE_STATE_ACCESS_EXPR)}
+PER_KINDS = {PER_ACTION: (ROLE_KIND_EXPR, STATE_ACCESS_EXPR)}
 
 
 def target(step, own, kind, region=REGION, token=None):
@@ -60,7 +56,7 @@ TARGETS = {
     ("terraform-cd.yml", "deploy-affected"): target("Deploy affected components", {"BASE_SHA"}, "apply", token=SECRETS_TOKEN),
     ("terraform-cd.yml", "dispatch"): target("Run", {"TFSTATE_ACCESS"}, PER_ACTION, token=SECRETS_TOKEN),
     ("in-vpc.yml", "start"): target("Start one runner (the pool's +1 start policy)", {"ASG"}, "apply", region=POOL_REGION),
-    ("in-vpc.yml", "run"): target("Run", {"TFSTATE_ACCESS"}, PER_MODE, token=JOB_TOKEN),
+    ("in-vpc.yml", "run"): target("Run", set(), "apply", token=JOB_TOKEN),
 }
 FILES = sorted({workflow for workflow, _ in TARGETS})
 
@@ -228,7 +224,7 @@ class CiAuthWorkflowTest(unittest.TestCase):
         self.assertEqual({k: v["kind"] for k, v in TARGETS.items()}, {
             ("terraform-ci.yml", "plan"): "plan", ("drift-detection.yml", "detect-drift"): "plan",
             ("disaster-recovery.yml", "disaster-recovery"): "plan", ("terraform-cd.yml", "deploy-affected"): "apply",
-            ("terraform-cd.yml", "dispatch"): PER_ACTION, ("in-vpc.yml", "start"): "apply", ("in-vpc.yml", "run"): PER_MODE})
+            ("terraform-cd.yml", "dispatch"): PER_ACTION, ("in-vpc.yml", "start"): "apply", ("in-vpc.yml", "run"): "apply"})
 
     def test_the_in_vpc_start_signs_in_through_the_pool_region_and_the_run_through_the_stack_region(self):
         self.assertEqual(TARGETS[("in-vpc.yml", "start")]["region"], POOL_REGION)
@@ -381,20 +377,6 @@ class CiAuthWorkflowTest(unittest.TestCase):
         # Dropping the whole ROLE_KIND env (the step then reads an unset variable) fails too.
         self.bad(key, lambda t: edit_job(t, key, lambda j: j.replace(f"        env:\n          ROLE_KIND: {ROLE_KIND_EXPR}\n", "", 1)),
                  "ROLE_KIND is not")
-
-    def test_negative_the_in_vpc_run_role_kind_and_state_access_follow_the_mode(self):
-        key = ("in-vpc.yml", "run")
-        for old, new, expect in (
-                (' --kind "$ROLE_KIND"', " --kind apply", "no single `role` step"),
-                (' --kind "$ROLE_KIND"', " --kind plan", "no single `role` step"),
-                (MODE_ROLE_KIND_EXPR, "apply", "ROLE_KIND is not"),
-                (MODE_ROLE_KIND_EXPR, "plan", "ROLE_KIND is not"),
-                (MODE_ROLE_KIND_EXPR, "${{ inputs.mode == 'plan' && 'plan' || 'apply' }}", "ROLE_KIND is not"),
-                (MODE_STATE_ACCESS_EXPR, "", "TFSTATE_ACCESS is not"),
-                (MODE_STATE_ACCESS_EXPR, "read", "TFSTATE_ACCESS is not")):
-            self.bad(key, lambda t: edit_job(t, key, lambda j: j.replace(old, new, 1)), expect)
-        self.bad(key, lambda t: edit_job(t, key, lambda j: j.replace(
-            f"        env:\n          ROLE_KIND: {MODE_ROLE_KIND_EXPR}\n", "", 1)), "ROLE_KIND is not")
 
     def test_negative_a_broken_marker_cannot_pass(self):
         """Renaming the step, or breaking the `atmos terraform`/`atmos workflow`/deploy-component.sh text, must fail, never skip."""
