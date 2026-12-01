@@ -44,6 +44,10 @@
 #   for plan (CI plans run with -lock=false), the write role for apply, named
 #   by the convention of the stack's own backend role_arn
 #   (stacks/orgs/fnx/_defaults.yaml), never read from the root stack's state.
+#   The plan role may also assume its stage's read-only DNS plan role in the
+#   network account (aws-iam-role/dns-plan-<stage>, catalog/aws-iam-role/
+#   dns-delegation.yaml), never a dns-apply one; that role's trust is the
+#   real control.
 #   The apply role also starts this stack's self-hosted runners (the +1 start
 #   policy of <settings.prefix>-github-runners only; check-cluster-api-ci.py
 #   checks the list) and uses kms/main's key by alias (a key ARN does not exist
@@ -93,7 +97,7 @@ components:
       vars:
         name: ci-plan
         role_description: "GitHub Actions OIDC role for terraform plan (read-only)"
-        policy_description: "Assume this stage's read-only state access role"
+        policy_description: "Assume this stage's read-only state access and DNS plan roles"
         # master, and pull_request where the stage plans pull requests (prod:
         # the second entry collapses onto master, which the override's
         # distinct() keeps once).
@@ -109,6 +113,12 @@ components:
               - sts:AssumeRole
             resources:
               - "arn:aws:iam::{{ .settings.environment.management_account_id }}:role/{{ .settings.tfstate.role_prefix }}{{ if eq .settings.context.stage `prod` }}-prod{{ end }}-read-role"
+          AssumeDnsPlanRole:
+            effect: Allow
+            actions:
+              - sts:AssumeRole
+            resources:
+              - "arn:aws:iam::{{ .settings.account_map.full_account_map.network }}:role/*-dns-plan-{{ .settings.context.stage }}"
 
     aws-iam-role/ci-apply:
       metadata:
