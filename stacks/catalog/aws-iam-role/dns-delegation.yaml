@@ -1,32 +1,32 @@
 ---
 # =============================================================================
-# aws-iam-role/dns-delegation-<stage> - the network account's DNS delegation roles
+# aws-iam-role/dns-<plan|apply>-<stage> - the network account's DNS roles
 # =============================================================================
 # Vendored Cloud Posse aws-iam-role v1.539.0 (vendor.yaml) in fnx-ue1-network
-# (stacks/orgs/fnx/network/_defaults.yaml): one role per delegated stage,
-# <tenant>-ue1-network-dns-delegation-<stage> for dev, staging and prod. A
-# stage's aws-dns-delegated assumes its own as aws.primary to write its NS
-# record into the apex zone (aws-dns-primary), and the stage's house dns
-# (network/main) assumes it as aws.dns_account to write the zone's DNSSEC DS
-# record beside it. This is Cloud Posse's account-map-less replacement for
-# iam-roles' dns_terraform_role_arn (owner decision OQ3, 2026-10-31).
+# (settings.dns.stack, stacks/orgs/fnx/network/_defaults.yaml): two roles per
+# delegated stage (dev, staging, prod), named like the CI roles they serve
+# (catalog/aws-iam-role/ci): <tenant>-ue1-network-dns-<kind>-<stage>. A
+# stage's aws-dns-delegated assumes one as aws.primary to read the apex zone
+# (aws-dns-primary) and write its NS record into it, and the stage's house dns
+# (network/main) as aws.dns_account to write the zone's DNSSEC DS record beside
+# it. This is Cloud Posse's account-map-less replacement for iam-roles'
+# dns_terraform_role_arn (owner decisions OQ3, 2026-10-31, and E4f OQ-F2).
 #
-# One role per stage, so no stage can rewrite another's delegation (a dev
-# principal must never change prod.<apex> NS/DS):
-# - Trust: only that stage's account, limited by aws:PrincipalArn to its CI
-#   apply roles (<stack>-ci-apply, catalog/aws-iam-role/ci*) and
-#   OrganizationAccountAccessRole (the first deploy, before CI), the
-#   principals the SCP baseline also treats as privileged. Never the CI plan
-#   roles: plans stay read-only (a plan of aws-dns-delegated or network/main
-#   in that stage cannot assume it).
-# - Permissions: read the zones; write only NS and DS records named exactly
-#   <stage>.<apex>.
-# check-domains.py fails an enabled aws-dns-delegated whose role trusts
-# another account or allows any other name, lacks the aws:PrincipalArn
-# apply-only limit (or lets ci-plan in), or sets managed_policy_arns,
-# assume_role_policy or a GitHub/EKS OIDC trust.
+# Per stage, so no stage can touch another's delegation (a dev principal must
+# never change prod.<apex> NS/DS), and per kind, so a plan never writes:
+# - dns-plan: read the zones only. Trusted only by that stage's account,
+#   limited by aws:PrincipalArn to its CI plan roles (<stack>-ci-plan).
+# - dns-apply: read the zones and write only NS and DS records named exactly
+#   <stage>.<apex>. Trusted only by that stage's account, limited to its CI
+#   apply roles (<stack>-ci-apply) and OrganizationAccountAccessRole (the first
+#   deploy, before CI), never the CI plan roles.
+# check-domains.py fails an enabled aws-dns-delegated whose stage lacks either
+# role, a plan role with any write or another principal, or an apply role that
+# trusts another account, allows any other name or lacks the apply-only limit,
+# and either role setting managed_policy_arns, assume_role_policy or an OIDC trust.
 #
-# Disabled until the apex and account IDs are real (preflight:
+# An instance names its stage once, settings.dns.delegated_stage; the abstracts
+# derive the rest. Disabled until the apex and account IDs are real (preflight:
 # docs/OPERATIONS.md#first-deploy-inputs, Domains and Account IDs).
 # =============================================================================
 
@@ -36,18 +36,23 @@ import:
 
 components:
   terraform:
-    # What every stage's role shares: the zone reads and the description.
-    aws-iam-role/dns-delegation:
+    # What both kinds share: the zone reads and the stage account's trust.
+    aws-iam-role/dns:
       metadata:
         type: abstract
         component: aws-iam-role
         inherits:
           - vendored
           - account-map-bypass
+      settings:
+        dns:
+          # Each instance sets it; empty here so the abstracts render.
+          delegated_stage: ""
       vars:
         enabled: true
-        role_description: "Writes one stage subdomain's NS and DS records into the apex zone (aws-dns-delegated aws.primary, dns aws.dns_account)"
-        policy_description: "Read Route 53 zones; NS and DS records of one delegated stage subdomain only"
+        principals:
+          AWS:
+            - "arn:aws:iam::{{ index .settings.account_map.full_account_map .settings.dns.delegated_stage }}:root"
         policy_statements:
           ReadZones:
             effect: Allow
@@ -64,80 +69,89 @@ components:
         tags:
           Component: "DNS"
 
-    # Each stage's write is a policy_documents JSON statement: policy_statements
-    # is a map(object) whose `any` condition must have one type in every
-    # statement, so a conditioned statement cannot sit beside ReadZones.
-    aws-iam-role/dns-delegation-dev:
+    aws-iam-role/dns-plan:
       metadata:
+        type: abstract
         component: aws-iam-role
-        enabled: false
         inherits:
-          - aws-iam-role/dns-delegation
+          - aws-iam-role/dns
       vars:
-        name: dns-delegation-dev
-        principals:
-          AWS:
-            - "arn:aws:iam::{{ .settings.account_map.full_account_map.dev }}:root"
+        name: "dns-plan-{{ .settings.dns.delegated_stage }}"
+        role_description: "Reads Route 53 zones for one stage's CI plans (aws-dns-delegated aws.primary, dns aws.dns_account)"
+        policy_description: "Read Route 53 zones"
         assume_role_conditions:
           - test: ArnLike
             variable: aws:PrincipalArn
             values:
-              - "arn:aws:iam::{{ .settings.account_map.full_account_map.dev }}:role/{{ .settings.context.tenant }}-*-ci-apply"
-              - "arn:aws:iam::{{ .settings.account_map.full_account_map.dev }}:role/OrganizationAccountAccessRole"
+              - "arn:aws:iam::{{ index .settings.account_map.full_account_map .settings.dns.delegated_stage }}:role/{{ .settings.context.tenant }}-*-ci-plan"
+
+    # The write is a policy_documents JSON statement: policy_statements is a
+    # map(object) whose `any` condition must have one type in every statement,
+    # so a conditioned statement cannot sit beside ReadZones.
+    aws-iam-role/dns-apply:
+      metadata:
+        type: abstract
+        component: aws-iam-role
+        inherits:
+          - aws-iam-role/dns
+      vars:
+        name: "dns-apply-{{ .settings.dns.delegated_stage }}"
+        role_description: "Writes one stage subdomain's NS and DS records into the apex zone (aws-dns-delegated aws.primary, dns aws.dns_account)"
+        policy_description: "Read Route 53 zones; NS and DS records of one delegated stage subdomain only"
+        assume_role_conditions:
+          - test: ArnLike
+            variable: aws:PrincipalArn
+            values:
+              - "arn:aws:iam::{{ index .settings.account_map.full_account_map .settings.dns.delegated_stage }}:role/{{ .settings.context.tenant }}-*-ci-apply"
+              - "arn:aws:iam::{{ index .settings.account_map.full_account_map .settings.dns.delegated_stage }}:role/OrganizationAccountAccessRole"
         policy_documents:
           - >-
             {"Version": "2012-10-17", "Statement": [{"Sid": "WriteDelegation", "Effect": "Allow",
             "Action": "route53:ChangeResourceRecordSets", "Resource": "arn:aws:route53:::hostedzone/*",
             "Condition": {"ForAllValues:StringEquals": {
-            "route53:ChangeResourceRecordSetsNormalizedRecordNames": ["dev.{{ .settings.environment.domain_name }}"],
+            "route53:ChangeResourceRecordSetsNormalizedRecordNames": ["{{ .settings.dns.delegated_stage }}.{{ .settings.environment.domain_name }}"],
             "route53:ChangeResourceRecordSetsRecordTypes": ["NS", "DS"]}}}]}
 
-    aws-iam-role/dns-delegation-staging:
-      metadata:
+    aws-iam-role/dns-plan-dev:
+      metadata: &plan
         component: aws-iam-role
         enabled: false
         inherits:
-          - aws-iam-role/dns-delegation
-      vars:
-        name: dns-delegation-staging
-        principals:
-          AWS:
-            - "arn:aws:iam::{{ .settings.account_map.full_account_map.staging }}:root"
-        assume_role_conditions:
-          - test: ArnLike
-            variable: aws:PrincipalArn
-            values:
-              - "arn:aws:iam::{{ .settings.account_map.full_account_map.staging }}:role/{{ .settings.context.tenant }}-*-ci-apply"
-              - "arn:aws:iam::{{ .settings.account_map.full_account_map.staging }}:role/OrganizationAccountAccessRole"
-        policy_documents:
-          - >-
-            {"Version": "2012-10-17", "Statement": [{"Sid": "WriteDelegation", "Effect": "Allow",
-            "Action": "route53:ChangeResourceRecordSets", "Resource": "arn:aws:route53:::hostedzone/*",
-            "Condition": {"ForAllValues:StringEquals": {
-            "route53:ChangeResourceRecordSetsNormalizedRecordNames": ["staging.{{ .settings.environment.domain_name }}"],
-            "route53:ChangeResourceRecordSetsRecordTypes": ["NS", "DS"]}}}]}
+          - aws-iam-role/dns-plan
+      settings:
+        dns:
+          delegated_stage: dev
 
-    aws-iam-role/dns-delegation-prod:
-      metadata:
+    aws-iam-role/dns-plan-staging:
+      metadata: *plan
+      settings:
+        dns:
+          delegated_stage: staging
+
+    aws-iam-role/dns-plan-prod:
+      metadata: *plan
+      settings:
+        dns:
+          delegated_stage: prod
+
+    aws-iam-role/dns-apply-dev:
+      metadata: &apply
         component: aws-iam-role
         enabled: false
         inherits:
-          - aws-iam-role/dns-delegation
-      vars:
-        name: dns-delegation-prod
-        principals:
-          AWS:
-            - "arn:aws:iam::{{ .settings.account_map.full_account_map.prod }}:root"
-        assume_role_conditions:
-          - test: ArnLike
-            variable: aws:PrincipalArn
-            values:
-              - "arn:aws:iam::{{ .settings.account_map.full_account_map.prod }}:role/{{ .settings.context.tenant }}-*-ci-apply"
-              - "arn:aws:iam::{{ .settings.account_map.full_account_map.prod }}:role/OrganizationAccountAccessRole"
-        policy_documents:
-          - >-
-            {"Version": "2012-10-17", "Statement": [{"Sid": "WriteDelegation", "Effect": "Allow",
-            "Action": "route53:ChangeResourceRecordSets", "Resource": "arn:aws:route53:::hostedzone/*",
-            "Condition": {"ForAllValues:StringEquals": {
-            "route53:ChangeResourceRecordSetsNormalizedRecordNames": ["prod.{{ .settings.environment.domain_name }}"],
-            "route53:ChangeResourceRecordSetsRecordTypes": ["NS", "DS"]}}}]}
+          - aws-iam-role/dns-apply
+      settings:
+        dns:
+          delegated_stage: dev
+
+    aws-iam-role/dns-apply-staging:
+      metadata: *apply
+      settings:
+        dns:
+          delegated_stage: staging
+
+    aws-iam-role/dns-apply-prod:
+      metadata: *apply
+      settings:
+        dns:
+          delegated_stage: prod

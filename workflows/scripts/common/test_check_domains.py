@@ -1,5 +1,6 @@
 """Tests for check-domains.py (stdlib only): python3 -m unittest discover -s workflows/scripts/common"""
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -668,7 +669,7 @@ class LogPolicyQuotaTest(unittest.TestCase):
 
 NET_ID = "111111111111"
 DEV_ID = "222222222222"
-ROLE = f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-delegation-dev"
+ROLE = f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-apply-dev"
 
 
 def write_document(*names: str, effect: str = "Allow", operator: str = "ForAllValues:StringEquals", types=("NS", "DS")) -> str:
@@ -684,7 +685,7 @@ def signed_stacks():
     """E6b-inst's target: network signs and logs the apex, dev its delegated zone, aws.primary's role allows it alone."""
     off = {"account_map_enabled": False}
     role = instance("aws-iam-role", {
-        **off, "name": "dns-delegation-dev",
+        **off, "name": "dns-apply-dev",
         "context": {"tenant": "fnx", "environment": "ue1", "stage": "network", "label_order": ["tenant", "environment", "stage", "name"]},
         "principals": {"AWS": [f"arn:aws:iam::{DEV_ID}:root"]},
         "assume_role_conditions": [{"test": "ArnLike", "variable": "aws:PrincipalArn", "values": [
@@ -693,15 +694,19 @@ def signed_stacks():
         "policy_documents": [write_document(DEV)],
     })
     role["settings"] = {"environment": {"account_id": NET_ID}}
+    plan = copy.deepcopy(role)
+    plan["vars"].update(name="dns-plan-dev", policy_documents=None, assume_role_conditions=[
+        {"test": "ArnLike", "variable": "aws:PrincipalArn", "values": [f"arn:aws:iam::{DEV_ID}:role/fnx-*-ci-plan"]}])
     signer = lambda key, name: instance("dns", {"dnssec_enabled": True, "external_zones": {
         key: {"name": name, "dnssec_enabled": True, "enable_query_logging": True}}})
     delegated = instance("aws-dns-delegated", {**off, "zone_config": [{"subdomain": "dev", "zone_name": SVC}],
                                                "account_map": {"iam_role_arn_templates": {"dns-delegation": ROLE}}})
-    delegated["settings"] = {"environment": {"account_id": DEV_ID}}
+    delegated["settings"] = {"environment": {"account_id": DEV_ID}, "context": {"stage": "dev"}, "dns": {"stack": "net"}}
     return {
         "net": {"components": {"terraform": {
             "aws-dns-primary": instance("aws-dns-primary", {**off, "domain_names": [SVC]}),
-            "aws-iam-role/dns-delegation-dev": role,
+            "aws-iam-role/dns-apply-dev": role,
+            "aws-iam-role/dns-plan-dev": plan,
             "network/primary": signer("apex", SVC),
         }}},
         "dev": {"components": {"terraform": {"aws-dns-delegated": delegated, "network/main": signer("main", DEV)}}},
@@ -745,10 +750,10 @@ class VendoredSigningTest(unittest.TestCase):
 
     def test_account_map_lookup_fails(self):
         stacks = signed_stacks()
-        del stacks["net"]["components"]["terraform"]["aws-iam-role/dns-delegation-dev"]["vars"]["account_map_enabled"]
+        del stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["account_map_enabled"]
         errors = self.errors(stacks)
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("aws-iam-role/dns-delegation-dev: account_map_enabled must be false", errors[0])
+        self.assertIn("aws-iam-role/dns-apply-dev: account_map_enabled must be false", errors[0])
 
     def test_record_names_from_statements_and_documents(self):
         statement = {"effect": "Allow", "actions": [check_domains.WRITE_ACTION],
@@ -779,7 +784,7 @@ class VendoredSigningTest(unittest.TestCase):
 
     def test_deny_naming_the_zone_does_not_allow_it(self):
         stacks = signed_stacks()
-        stacks["net"]["components"]["terraform"]["aws-iam-role/dns-delegation-dev"]["vars"]["policy_documents"] = [
+        stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["policy_documents"] = [
             write_document(DEV, effect="Deny")]
         errors = self.errors(stacks)
         self.assertEqual(len(errors), 1, errors)
@@ -793,14 +798,14 @@ class VendoredSigningTest(unittest.TestCase):
                                       ("unconditioned", unconditioned, "also allows *")):
             with self.subTest(case):
                 stacks = signed_stacks()
-                stacks["net"]["components"]["terraform"]["aws-iam-role/dns-delegation-dev"]["vars"]["policy_documents"] = [document]
+                stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["policy_documents"] = [document]
                 errors = self.errors(stacks)
                 self.assertEqual(len(errors), 1, errors)
                 self.assertIn(f"the delegation role {ROLE} {named}", errors[0])
 
     def test_role_trusting_another_account_fails(self):
         stacks = signed_stacks()
-        role = stacks["net"]["components"]["terraform"]["aws-iam-role/dns-delegation-dev"]["vars"]
+        role = stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]
         role["principals"]["AWS"].append("arn:aws:iam::333333333333:root")
         errors = self.errors(stacks)
         self.assertEqual(len(errors), 1, errors)
@@ -808,7 +813,7 @@ class VendoredSigningTest(unittest.TestCase):
         role["principals"] = {"AWS": ["*"]}
         self.assertIn("trusts AWS *", self.errors(stacks)[0])
         stacks = signed_stacks()
-        del stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["settings"]
+        del stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["settings"]["environment"]
         self.assertIn("account id is unknown", self.errors(stacks)[0])
 
     def test_role_widening_inputs_fail(self):
@@ -823,12 +828,12 @@ class VendoredSigningTest(unittest.TestCase):
         for key, (value, named) in cases.items():
             with self.subTest(key):
                 stacks = signed_stacks()
-                stacks["net"]["components"]["terraform"]["aws-iam-role/dns-delegation-dev"]["vars"][key] = value
+                stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"][key] = value
                 errors = self.errors(stacks)
                 self.assertEqual(len(errors), 1, errors)
                 self.assertIn(f"the delegation role {ROLE} {named}", errors[0])
         stacks = signed_stacks()
-        role = stacks["net"]["components"]["terraform"]["aws-iam-role/dns-delegation-dev"]["vars"]
+        role = stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]
         role.update(managed_policy_arns=[], github_oidc_provider_enabled=False, assume_role_policy=None)
         self.assertEqual(self.errors(stacks), [])
 
@@ -852,15 +857,66 @@ class VendoredSigningTest(unittest.TestCase):
         for case, (conditions, named) in cases.items():
             with self.subTest(case):
                 stacks = signed_stacks()
-                stacks["net"]["components"]["terraform"]["aws-iam-role/dns-delegation-dev"]["vars"]["assume_role_conditions"] = conditions
+                stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["assume_role_conditions"] = conditions
                 errors = self.errors(stacks)
                 self.assertEqual(len(errors), 1, errors)
                 self.assertIn(f"the delegation role {ROLE} ", errors[0])
                 self.assertIn(named, errors[0])
         stacks = signed_stacks()
-        stacks["net"]["components"]["terraform"]["aws-iam-role/dns-delegation-dev"]["vars"]["assume_role_conditions"].append(
+        stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["assume_role_conditions"].append(
             {"test": "ArnNotLike", "variable": "aws:PrincipalArn", "values": [f"{arn}fnx-*-ci-plan"]})
         self.assertEqual(self.errors(stacks), [])
+
+    def plan_errors(self, change):
+        stacks = signed_stacks()
+        change(stacks["net"]["components"]["terraform"]["aws-iam-role/dns-plan-dev"]["vars"])
+        return self.errors(stacks)
+
+    def test_plan_role_writing_or_trusting_more_than_ci_plan_fails(self):
+        """E4f OQ-F2: the stage's plan role reads Route 53 only and trusts only that stage's *-ci-plan."""
+        arn, plan_role = f"arn:aws:iam::{DEV_ID}:role/", ROLE.replace("dns-apply-dev", "dns-plan-dev")
+        trust = lambda *values: lambda v: v.update(assume_role_conditions=[
+            {"test": "ArnLike", "variable": "aws:PrincipalArn", "values": list(values)}])
+        statement = lambda **s: lambda v: v["policy_statements"].update(X={"effect": "Allow", "resources": ["*"], **s})
+        cases = {
+            "write document": (lambda v: v.update(policy_documents=[write_document(DEV)]), "allows route53:ChangeResourceRecordSets"),
+            "route53:*": (statement(actions=["route53:*"]), "allows route53:*"),
+            "other service": (statement(actions=["sts:AssumeRole"]), "allows sts:AssumeRole"),
+            "not_actions": (statement(not_actions=["route53:ChangeResourceRecordSets"]), "allows NotAction"),
+            "OrganizationAccountAccessRole": (trust(f"{arn}fnx-*-ci-plan", f"{arn}OrganizationAccountAccessRole"),
+                                              "OrganizationAccountAccessRole assume it"),
+            "ci-apply": (trust(f"{arn}fnx-*-ci-apply"), f"lets aws:PrincipalArn {arn}fnx-*-ci-apply assume it"),
+            "* in condition": (trust(f"{arn}*"), f"lets aws:PrincipalArn {arn}* assume it"),
+            "* principal": (lambda v: v.update(principals={"AWS": ["*"]}), "trusts AWS *"),
+            "no condition": (lambda v: v.update(assume_role_conditions=[]), "the CI apply roles included"),
+            "managed policy": (lambda v: v.update(managed_policy_arns=["arn:aws:iam::aws:policy/ReadOnlyAccess"]),
+                               "attaches managed policies"),
+        }
+        for case, (change, named) in cases.items():
+            with self.subTest(case):
+                errors = self.plan_errors(change)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"dev: aws-dns-delegated: the plan role {plan_role} ", errors[0])
+                self.assertIn(named, errors[0])
+        deny = json.dumps({"Statement": [{"Effect": "Deny", "Action": "route53:*", "Resource": "*"}]})
+        self.assertEqual(self.plan_errors(lambda v: v.update(policy_documents=[deny])), [])
+
+    def test_missing_or_disabled_plan_role_fails(self):
+        for case in ("missing", "disabled", "other stage", "no dns stack"):
+            with self.subTest(case):
+                stacks = signed_stacks()
+                net, delegated = stacks["net"]["components"]["terraform"], stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]
+                if case == "missing":
+                    del net["aws-iam-role/dns-plan-dev"]
+                elif case == "disabled":
+                    net["aws-iam-role/dns-plan-dev"]["metadata"]["enabled"] = False
+                elif case == "other stage":
+                    delegated["settings"]["context"]["stage"] = "staging"
+                else:
+                    del delegated["settings"]["dns"]
+                errors = self.errors(stacks)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("is not deployable: this stage's CI plans could not read the apex zone", errors[0])
 
     def test_zone_ids_readers_follow_an_external_zone(self):
         # dns zone_ids maps external_zones keys too: acm keeps reading network/main .zone_ids.main.
@@ -887,7 +943,7 @@ class VendoredSigningTest(unittest.TestCase):
     def test_wrong_role_or_unallowed_name_fails(self):
         stacks = signed_stacks()
         templates = stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["vars"]["account_map"]["iam_role_arn_templates"]
-        templates["dns-delegation"] = ROLE.replace("delegation-dev", "delegation-prod")
+        templates["dns-delegation"] = ROLE.replace("apply-dev", "apply-prod")
         errors = self.errors(stacks)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("is not the ARN of a deployable aws-iam-role instance", errors[0])
@@ -905,7 +961,7 @@ class RoleArnTest(unittest.TestCase):
 
     def arn(self, variables=None, context=None, **vars_):
         role = instance("aws-iam-role", {
-            "name": "dns-delegation-dev", **vars_, **(variables or {}),
+            "name": "dns-apply-dev", **vars_, **(variables or {}),
             "context": {"tenant": "fnx", "environment": "ue1", "stage": "network",
                         "label_order": ["tenant", "environment", "stage", "name", "attributes"], **(context or {})}})
         role["settings"] = {"environment": {"account_id": NET_ID}}
@@ -915,13 +971,13 @@ class RoleArnTest(unittest.TestCase):
         self.assertEqual(self.arn(), ROLE)
 
     def test_var_over_context_special_characters_case_and_delimiter(self):
-        self.assertEqual(self.arn(stage="net_work"), f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-delegation-dev")
+        self.assertEqual(self.arn(stage="net_work"), f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-apply-dev")
         self.assertEqual(self.arn(name="DNS-Dev"), f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-dev")
-        self.assertEqual(self.arn(delimiter=""), f"arn:aws:iam::{NET_ID}:role/fnxue1networkdns-delegation-dev")
+        self.assertEqual(self.arn(delimiter=""), f"arn:aws:iam::{NET_ID}:role/fnxue1networkdns-apply-dev")
 
     def test_attributes_are_context_then_var(self):
         self.assertEqual(self.arn(attributes=["v"], context={"attributes": ["c"]}),
-                         f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-delegation-dev-c-v")
+                         f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-apply-dev-c-v")
 
     def test_no_account_or_no_fullname_has_no_arn(self):
         self.assertIsNone(self.arn(use_fullname=False))
