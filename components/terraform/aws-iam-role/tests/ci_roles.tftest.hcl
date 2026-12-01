@@ -5,7 +5,7 @@
 # (master; pull_request on the plan role only where the stage plans pull requests, never in
 # prod; an environment constraint kept as it is), no wildcard subject, the trust's audience
 # and federated principal, the role names CI derives (ci-apply-role-arn.py), and each role's
-# policy (plan: its stage's read-only state role only; apply: the write state role, this
+# policy (plan: its stage's read-only state role and DNS plan role only; apply: the write state role, this
 # stack's runner pools and kms/main's alias). Admin and PowerUser on ci-plan, and every
 # trusted_github_repos entry's shape, are lint's (check-prod-protection.py), which sees the
 # resolved stacks. The real AWS provider with dummy credentials: aws_iam_policy_document
@@ -77,6 +77,11 @@ variables {
       actions   = ["sts:AssumeRole"]
       resources = ["arn:aws:iam::111111111111:role/fnx-terraform-backend-read-role"]
     }
+    AssumeDnsPlanRole = {
+      effect    = "Allow"
+      actions   = ["sts:AssumeRole"]
+      resources = ["arn:aws:iam::333333333333:role/*-dns-plan-dev"]
+    }
   }
 }
 
@@ -112,10 +117,11 @@ run "nonprod_plan_role_trusts_master_and_pull_request_exactly" {
   }
 
   assert {
-    condition = [for s in jsondecode(output.role.policy).Statement : [s.Sid, flatten([s.Action]), flatten([s.Resource])]] == [
-      ["AssumeStateReadRoles", ["sts:AssumeRole"], ["arn:aws:iam::111111111111:role/fnx-terraform-backend-read-role"]],
-    ]
-    error_message = "The plan role's own policy may only assume its stage's read-only state role."
+    condition = toset([for s in jsondecode(output.role.policy).Statement : jsonencode([s.Sid, s.Effect, flatten([s.Action]), flatten([s.Resource])])]) == toset([
+      jsonencode(["AssumeStateReadRoles", "Allow", ["sts:AssumeRole"], ["arn:aws:iam::111111111111:role/fnx-terraform-backend-read-role"]]),
+      jsonencode(["AssumeDnsPlanRole", "Allow", ["sts:AssumeRole"], ["arn:aws:iam::333333333333:role/*-dns-plan-dev"]]),
+    ])
+    error_message = "The plan role's own policy may only assume its stage's read-only state role and its stage's DNS plan role in the network account."
   }
 }
 
