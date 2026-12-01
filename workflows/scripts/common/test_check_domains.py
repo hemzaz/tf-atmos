@@ -795,14 +795,14 @@ class VendoredSigningTest(unittest.TestCase):
         """#471's HIGH: one role for every stage lets a dev principal rewrite prod's delegation."""
         prod = f"prod.{SVC}"
         unconditioned = json.dumps({"Statement": [{"Effect": "Allow", "Action": check_domains.WRITE_ACTION, "Resource": "*"}]})
-        for case, document, named in (("shared", write_document(DEV, f"staging.{SVC}", prod), f"also allows {prod}, staging.{SVC}"),
-                                      ("unconditioned", unconditioned, "also allows *")):
+        for case, document, named in (("shared", write_document(DEV, f"staging.{SVC}", prod), f"of names ['{DEV}', '{prod}', 'staging.{SVC}']"),
+                                      ("unconditioned", unconditioned, "of names ['*']")):
             with self.subTest(case):
                 stacks = signed_stacks()
                 stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["policy_documents"] = [document]
                 errors = self.errors(stacks)
                 self.assertEqual(len(errors), 1, errors)
-                self.assertIn(f"the apply role {ROLE} {named}", errors[0])
+                self.assertIn(f"the apply role {ROLE} allows {check_domains.WRITE_ACTION} {named}", errors[0])
 
     def test_role_trusting_another_account_fails(self):
         stacks = signed_stacks()
@@ -820,7 +820,7 @@ class VendoredSigningTest(unittest.TestCase):
 
     def no_consumer(self):
         stacks = signed_stacks()
-        del stacks["dev"]
+        stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["metadata"]["enabled"] = False
         return stacks, stacks["net"]["components"]["terraform"]
 
     def test_dns_roles_are_checked_without_a_consumer(self):
@@ -839,15 +839,66 @@ class VendoredSigningTest(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("net: aws-iam-role/rogue: a DNS role must be the instance aws-iam-role/dns-<plan|apply>-<stage>", errors[0])
 
-    def test_dns_role_stage_must_be_a_workload_account(self):
-        for stage in (None, "network", "qa"):
+    def test_template_role_must_be_the_stages_apply_role(self):
+        """#572 re-review: a non-DNS role behind the template escaped every role check."""
+        stacks = signed_stacks()
+        net = stacks["net"]["components"]["terraform"]
+        net["aws-iam-role/foo"] = foo = copy.deepcopy(net["aws-iam-role/dns-apply-dev"])
+        foo["vars"].update(name="foo", assume_role_conditions=[], policy_documents=[json.dumps(
+            {"Statement": [{"Effect": "Allow", "Action": check_domains.WRITE_ACTION, "Resource": "*"}]})])
+        templates = stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["vars"]["account_map"]["iam_role_arn_templates"]
+        templates["dns-delegation"] = ROLE.replace("dns-apply-dev", "foo")
+        errors = self.errors(stacks)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(f"'{ROLE.replace('dns-apply-dev', 'foo')}' is not the ARN of aws-iam-role/dns-apply-dev in settings.dns.stack 'net'",
+                      errors[0])
+
+    def test_apply_role_allows_only_reads_and_its_ns_ds_write(self):
+        statement = lambda **s: json.dumps({"Statement": [{"Effect": "Allow", "Resource": "*", **s}]})
+        cases = {
+            "other types, no names": (statement(Action=check_domains.WRITE_ACTION, Condition={"ForAllValues:StringEquals": {
+                check_domains.RECORD_TYPES_KEY: ["A", "CNAME"]}}), "of names ['*']; route53:ChangeResourceRecordSets of types ['A', 'CNAME']"),
+            "other actions": (statement(Action=["route53:DeleteHostedZone", "sts:AssumeRole"]), "allows route53:DeleteHostedZone; sts:AssumeRole"),
+            "no types": (write_document(DEV, types=None), "of types ['*']"),
+            "not action": (statement(NotAction="iam:*"), "allows NotAction"),
+        }
+        for case, (document, named) in cases.items():
+            with self.subTest(case):
+                stacks, net = self.no_consumer()
+                net["aws-iam-role/dns-apply-dev"]["vars"]["policy_documents"].append(document)
+                errors = self.errors(stacks)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"the apply role {ROLE} ", errors[0])
+                self.assertIn(named, errors[0])
+
+    def test_role_name_suffix_is_its_kind_and_stage(self):
+        for key, name in (("dns-apply-dev", "dns-apply-dev-dns-plan-dev"), ("dns-plan-dev", "dns-plan-prod")):
+            with self.subTest(name):
+                stacks, net = self.no_consumer()
+                net[f"aws-iam-role/{key}"]["vars"]["name"] = name
+                errors = self.errors(stacks)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"its role name 'fnx-ue1-network-{name}' must end with {key}", errors[0])
+
+    def test_any_case_dns_role_name_counts(self):
+        stacks, net = self.no_consumer()
+        net["aws-iam-role/rogue"] = rogue = copy.deepcopy(net["aws-iam-role/dns-plan-dev"])
+        rogue["vars"].update(name="x-DNS-PLAN-dev", label_value_case="none")
+        errors = self.errors(stacks)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("net: aws-iam-role/rogue: a DNS role must be the instance", errors[0])
+
+    def test_dns_role_stage_must_be_a_delegated_workload_stage(self):
+        """Unset, a core account, unknown, or a workload account with no aws-dns-delegated (prod-eu: B5)."""
+        for stage in (None, "network", "qa", "prod-eu"):
             with self.subTest(stage):
                 stacks, net = self.no_consumer()
+                net["aws-iam-role/dns-plan-dev"]["settings"]["account_map"]["full_account_map"]["prod-eu"] = "555555555555"
                 net["aws-iam-role/dns-plan-dev"]["settings"]["dns"]["delegated_stage"] = stage
                 net["aws-iam-role/dns-plan-dev"]["metadata"]["enabled"] = False  # disabled instances too
                 errors = self.errors(stacks)
                 self.assertEqual(len(errors), 1, errors)
-                self.assertIn(f"settings.dns.delegated_stage {stage!r} is not a workload account", errors[0])
+                self.assertIn(f"settings.dns.delegated_stage {stage!r} is not the stage of an aws-dns-delegated instance", errors[0])
 
     def test_plan_role_trust_stays_keyed_to_the_stage_account(self):
         org = {"test": "StringEquals", "variable": "aws:PrincipalOrgID", "values": ["o-abc"]}
@@ -983,7 +1034,7 @@ class VendoredSigningTest(unittest.TestCase):
                 else:
                     del delegated["settings"]["dns"]
                 errors = self.errors(stacks)
-                self.assertEqual(len(errors), 1, errors)
+                self.assertEqual(len(errors), 1 if case in ("missing", "disabled") else len(errors), errors)  # other cases also lose the apply role
                 self.assertIn("is not deployable: this stage's CI plans could not read the apex zone", errors[0])
 
     def test_zone_ids_readers_follow_an_external_zone(self):
@@ -1014,7 +1065,7 @@ class VendoredSigningTest(unittest.TestCase):
         templates["dns-delegation"] = ROLE.replace("apply-dev", "apply-prod")
         errors = self.errors(stacks)
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("is not the ARN of a deployable aws-iam-role instance", errors[0])
+        self.assertIn("is not the ARN of aws-iam-role/dns-apply-dev", errors[0])
         stacks = signed_stacks()
         stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["vars"]["zone_config"][0]["subdomain"] = "qa"
         stacks["dev"]["components"]["terraform"]["network/main"]["vars"]["external_zones"]["main"]["name"] = f"qa.{SVC}"

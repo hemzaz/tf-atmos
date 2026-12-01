@@ -58,16 +58,18 @@ dns instance of its stack with dnssec_enabled (and the instance's dnssec_enabled
 enable_query_logging, and no zone of an instance. Those instances, and aws-iam-role, run without
 account-map (Cloud Posse Evolution 4): account_map_enabled false. A deployable aws-dns-delegated
 then assumes account_map.iam_role_arn_templates["dns-delegation"] as aws.primary, which must be
-the ARN of a deployable aws-iam-role instance of this stage's account whose policy lets it write the
-zone's NS records (route53:ChangeResourceRecordSetsNormalizedRecordNames, counted from Allow
-statements only), and its CI plans' aws-iam-role/dns-plan-<settings.context.stage> in
-settings.dns.stack must be deployable.
+the ARN of the deployable aws-iam-role/dns-apply-<settings.context.stage> in settings.dns.stack,
+of this stage's account, whose policy lets it write the zone's NS records
+(route53:ChangeResourceRecordSetsNormalizedRecordNames, counted from Allow statements only), and its
+CI plans' aws-iam-role/dns-plan-<stage> there must be deployable.
 Every DNS role is checked on its own, consumer or not: a non-abstract aws-iam-role/dns-* instance, or a
-deployable aws-iam-role named *-dns-<plan|apply>-*, must be aws-iam-role/dns-<kind>-<stage> with
-settings.dns.delegated_stage a workload account of settings.account_map.full_account_map, and trust
+deployable aws-iam-role named *-dns-<plan|apply>-* in any case, must be aws-iam-role/dns-<kind>-<stage>
+whose role name ends with dns-<kind>-<stage>, with settings.dns.delegated_stage the stage of an
+aws-dns-delegated instance and a workload account of settings.account_map.full_account_map, and trust
 only that account. A plan role allows Route 53 Get*/List* only and limits aws:PrincipalArn to that
-account's <tenant>-*-ci-plan roles; an apply role writes NS/DS of <stage>.<apex> only and limits it to
-<tenant>-*-ci-apply and OrganizationAccountAccessRole. managed_policy_arns, assume_role_policy and the
+account's <tenant>-*-ci-plan roles; an apply role allows only those reads plus
+route53:ChangeResourceRecordSets limited to the names {<stage>.<apex>} and types within {NS, DS}, and
+limits it to <tenant>-*-ci-apply and OrganizationAccountAccessRole. managed_policy_arns, assume_role_policy and the
 GitHub/EKS OIDC trusts would bypass all of it, so any of them set fails. No zone in a
 settings.dns.stack may be private: the plan roles read every zone of that account.
 Exits 1 on any violation.
@@ -711,67 +713,109 @@ def write_actions(role: dict) -> list[str]:
     return sorted(found)
 
 
-def plan_role_error(stacks: dict, consumer: dict) -> Optional[str]:
-    """The role a DNS consumer's CI plans assume, aws-iam-role/dns-plan-<stage> in settings.dns.stack, if not deployable."""
+def stage_role(stacks: dict, consumer: dict, kind: str) -> tuple[str, Optional[dict]]:
+    """A DNS consumer's aws-iam-role/dns-<kind>-<settings.context.stage> in its settings.dns.stack: (where, the
+    instance when deployable)."""
     settings = consumer.get("settings") or {}
     stack, stage = (settings.get("dns") or {}).get("stack"), (settings.get("context") or {}).get("stage")
-    name = f"aws-iam-role/dns-plan-{stage}"
+    name = f"aws-iam-role/dns-{kind}-{stage}"
     terraform = (stacks.get(stack) or {}).get("components", {}).get("terraform", {}) if isinstance(stack, str) else {}
-    if check_dependencies.is_deployable(terraform.get(name) or {"metadata": {"enabled": False}}):
-        return None
-    return f"{name} in settings.dns.stack {stack!r} is not deployable: this stage's CI plans could not read the apex zone"
+    role = terraform.get(name)
+    return f"{name} in settings.dns.stack {stack!r}", role if role and check_dependencies.is_deployable(role) else None
 
 
-# A DNS role's name (ci-plan may assume any <network account>:role/*-dns-plan-<stage>, catalog/aws-iam-role/ci).
-DNS_ROLE = re.compile(r"(?:^|[-/])dns-(plan|apply)-")
+# A DNS role's name (ci-plan may assume any <network account>:role/*-dns-plan-<stage>, catalog/aws-iam-role/ci):
+# IAM role names are case-insensitive, so any case counts.
+DNS_ROLE = re.compile(r"(?:^|[-/])dns-(plan|apply)-", re.IGNORECASE)
+DNS_INSTANCE = re.compile(r"aws-iam-role/dns-(plan|apply)-(.+)")
 
 
-def stage_account(role: dict) -> tuple[Optional[str], Optional[str]]:
-    """(settings.dns.delegated_stage, its account ID) when that stage is a workload account of the static map."""
+def delegated_stages(stacks: dict) -> set:
+    """The stages that delegate a zone: settings.context.stage of every non-abstract aws-dns-delegated."""
+    return {((i.get("settings") or {}).get("context") or {}).get("stage")
+            for s in stacks.values() for n, i in s.get("components", {}).get("terraform", {}).items()
+            if (i.get("metadata") or {}).get("type") != "abstract" and check_dependencies.module_name(n, i) == DELEGATED}
+
+
+def stage_account(role: dict, stages: set) -> tuple[Optional[str], Optional[str]]:
+    """(settings.dns.delegated_stage, its account ID) when that stage delegates a zone from a workload account."""
     settings = role.get("settings") or {}
     stage = (settings.get("dns") or {}).get("delegated_stage")
     accounts = (settings.get("account_map") or {}).get("full_account_map") or {}
-    if not isinstance(stage, str) or stage not in accounts or stage in first_deploy_inputs.CORE_ACCOUNTS:
+    if stage not in stages or stage not in accounts or stage in first_deploy_inputs.CORE_ACCOUNTS:
         return stage, None
     return stage, str(accounts[stage])
+
+
+def condition_values(statement: dict, key: str) -> Optional[set]:
+    """Every StringEquals / ForAllValues:StringEquals value of a condition key, or None when none limits it."""
+    condition = statement.get("Condition") if isinstance(statement.get("Condition"), dict) else {}
+    found = [condition[op][key] for op in NAME_OPERATORS if isinstance(condition.get(op), dict) and key in condition[op]]
+    return {v for values in found for v in as_list(values)} if found else None
+
+
+def apply_policy_problems(role: dict, record: str) -> list[str]:
+    """What a DNS apply role's Allow statements grant beyond Route 53 Get*/List* and a NS/DS write of record only."""
+    found = []
+    for statement in policy_statements(role):
+        if str(statement.get("Effect", "")).lower() != "allow":
+            continue
+        if statement.get("NotAction") is not None:
+            found.append("NotAction")
+        actions = as_list(statement.get("Action"))
+        found += [a for a in actions if not a.lower().startswith(READ_ACTION_PREFIXES) and a.lower() != WRITE_ACTION.lower()]
+        if WRITE_ACTION.lower() not in {a.lower() for a in actions}:
+            continue
+        names, types = condition_values(statement, RECORD_NAMES_KEY), condition_values(statement, RECORD_TYPES_KEY)
+        if names is None or {normalize(n) for n in names} != {record}:
+            found.append(f"{WRITE_ACTION} of names {sorted(names or [ANY_NAME])}")
+        if not types or not {t.upper() for t in types} <= {"NS", "DS"}:
+            found.append(f"{WRITE_ACTION} of types {sorted(types or [ANY_NAME])}")
+    return found
 
 
 def dns_role_errors(stacks: dict) -> list[str]:
     """Every DNS role, found by instance name or by role name, checked on its own (enabled before its consumers).
 
     A non-abstract aws-iam-role/dns-* instance, or a deployable aws-iam-role whose role is named *-dns-<kind>-*,
-    must be aws-iam-role/dns-<kind>-<stage> with settings.dns.delegated_stage a workload account, and its trust and
-    policy are those of its kind for that account: plan reads Route 53 only and trusts <tenant>-*-ci-plan; apply
-    writes only <stage>.<apex> and trusts <tenant>-*-ci-apply and OrganizationAccountAccessRole.
+    must be aws-iam-role/dns-<kind>-<stage> named *dns-<kind>-<stage>, with settings.dns.delegated_stage a delegated
+    stage's workload account, and its trust and policy are those of its kind for that account: plan reads Route 53
+    only and trusts <tenant>-*-ci-plan; apply reads Route 53 and writes only <stage>.<apex> NS/DS, and trusts
+    <tenant>-*-ci-apply and OrganizationAccountAccessRole.
     """
-    errors = []
+    errors, stages = [], delegated_stages(stacks)
     for stack_name, stack in sorted(stacks.items()):
         for key, role in sorted(stack.get("components", {}).get("terraform", {}).items()):
             if (role.get("metadata") or {}).get("type") == "abstract" or check_dependencies.module_name(key, role) != "aws-iam-role":
                 continue
             deployable = check_dependencies.is_deployable(role)
-            found = DNS_ROLE.search(ci_apply_role_arn.role_name(role)) if deployable else None
-            if not (found or key.startswith("aws-iam-role/dns-")):
+            name = ci_apply_role_arn.role_name(role) if deployable else ""
+            if not (DNS_ROLE.search(name) or key.casefold().startswith("aws-iam-role/dns-")):
                 continue
-            found, (stage, account_id), where = found or DNS_ROLE.search(key), stage_account(role), f"{stack_name}: {key}"
+            (stage, account_id), where, instance = stage_account(role, stages), f"{stack_name}: {key}", DNS_INSTANCE.fullmatch(key)
             if account_id is None:
-                errors.append(f"{where}: settings.dns.delegated_stage {stage!r} is not a workload account of "
-                              "settings.account_map.full_account_map")
+                errors.append(f"{where}: settings.dns.delegated_stage {stage!r} is not the stage of an aws-dns-delegated "
+                              "instance with a workload account in settings.account_map.full_account_map")
                 continue
-            kind = found.group(1) if found else None
-            if key != f"aws-iam-role/dns-{kind}-{stage}":
+            if not instance or instance.group(2) != stage:
                 errors.append(f"{where}: a DNS role must be the instance aws-iam-role/dns-<plan|apply>-<stage> of its "
                               "kind and settings.dns.delegated_stage (catalog/aws-iam-role/dns-delegation)")
                 continue
+            kind = instance.group(1)
             if not deployable:
+                continue
+            if not re.fullmatch(rf"(?:.*[-/])?dns-{kind}-{re.escape(stage)}", name, re.IGNORECASE):
+                errors.append(f"{where}: its role name {name!r} must end with dns-{kind}-{stage}, its kind and stage")
                 continue
             problems = trust_errors(role, account_id) + widening_errors(role, account_id, kind)
             if kind == "plan" and write_actions(role):
                 problems.append(f"allows {', '.join(write_actions(role))}: a plan role reads Route 53 only (Get*/List*)")
             domain = ((role.get("settings") or {}).get("environment") or {}).get("domain_name")
-            others = sorted(record_names(role) - {normalize(f"{stage}.{domain}")}) if kind == "apply" else []
-            if others:
-                problems.append(f"also allows {', '.join(others)}: an apply role writes only {stage}.{domain}")
+            record = normalize(f"{stage}.{domain}")
+            extra = apply_policy_problems(role, record) if kind == "apply" else []
+            if extra:
+                problems.append(f"allows {'; '.join(extra)}: an apply role reads Route 53 (Get*/List*) and writes only "
+                                f"{record} NS/DS")
             errors += [f"{where}: the {kind} role {role_arn(role) or key} {p}" for p in problems]
     return errors
 
@@ -794,14 +838,8 @@ def private_zone_errors(stacks: dict) -> list[str]:
 
 
 def vendored_dns_errors(stacks: dict) -> list[str]:
-    """Unsigned or unlogged vendored zones, account-map lookups, and a wrong aws.primary role."""
-    errors, roles = [], {}
-    for stack in stacks.values():
-        for name, instance in stack.get("components", {}).get("terraform", {}).items():
-            if check_dependencies.is_deployable(instance) and check_dependencies.module_name(name, instance) == "aws-iam-role":
-                arn = role_arn(instance)
-                if arn:
-                    roles[arn] = instance
+    """Unsigned or unlogged vendored zones, account-map lookups, a wrong aws.primary role, and the DNS roles."""
+    errors, stages = [], delegated_stages(stacks)
     for stack_name, stack in sorted(stacks.items()):
         instances = stack.get("components", {}).get("terraform", {})
         for name, instance in sorted(instances.items()):
@@ -817,23 +855,25 @@ def vendored_dns_errors(stacks: dict) -> list[str]:
             errors += [f"{where}: {p}" for p in (signer_of(stacks, stack_name, z, instances) for z in zones) if p]
             if module != DELEGATED:
                 continue
-            problem = plan_role_error(stacks, instance)
-            errors += [f"{where}: {problem}"] if problem else []
+            label, plan = stage_role(stacks, instance, "plan")
+            errors += [] if plan else [f"{where}: {label} is not deployable: this stage's CI plans could not read the apex zone"]
+            # aws.primary's role is exactly this stage's apply role, so dns_role_errors holds its trust and policy.
+            label, role = stage_role(stacks, instance, "apply")
             arn = ((variables.get("account_map") or {}).get("iam_role_arn_templates") or {}).get(DELEGATION_ROLE_KEY)
-            role = roles.get(arn) if isinstance(arn, str) else None
-            if role is None:
+            if role is None or role_arn(role) != arn:
                 errors.append(f"{where}: account_map.iam_role_arn_templates.{DELEGATION_ROLE_KEY} {arn!r} is not the ARN "
-                              "of a deployable aws-iam-role instance: aws.primary could not assume it")
+                              f"of {label}, deployable: aws.primary must assume this stage's apply role")
                 continue
             allowed = record_names(role)
             errors += [f"{where}: zone {z.name}: the delegation role {arn} does not allow it in {RECORD_NAMES_KEY}"
                        for z in zones if normalize(z.name) not in allowed and ANY_NAME not in allowed]
-            # The role's own trust and names are dns_role_errors'; here, that it is this stage account's.
             account_id = ((instance.get("settings") or {}).get("environment") or {}).get("account_id")
-            if stage_account(role)[1] != account_id or not account_id:
+            if stage_account(role, stages)[1] != account_id or not account_id:
                 errors.append(f"{where}: the delegation role {arn} is not this stage account's ({account_id}): "
-                              f"its settings.dns.delegated_stage is {stage_account(role)[0]!r}")
+                              f"its settings.dns.delegated_stage is {stage_account(role, stages)[0]!r}")
     return errors + dns_role_errors(stacks) + private_zone_errors(stacks)
+
+
 
 
 def query_log_suffix(variables: dict) -> Optional[str]:
