@@ -871,6 +871,32 @@ class VendoredSigningTest(unittest.TestCase):
                 self.assertIn(f"the apply role {ROLE} ", errors[0])
                 self.assertIn(named, errors[0])
 
+    def test_policy_documents_are_read_as_terraform_reads_them(self):
+        """#572 round 3: aws_iam_policy_document decodes keys case-insensitively, the last duplicate winning."""
+        cases = {
+            "lowercase keys": ('{"statement":[{"effect":"Allow","action":"route53:ChangeResourceRecordSets","resource":"*"}]}',
+                               "that are not IAM elements"),
+            "lowercase route53:*": ('{"statement":[{"effect":"Allow","action":"route53:*","resource":"*"}]}',
+                                    "that are not IAM elements"),
+            "case-only duplicate": ('{"Statement":[{"Effect":"Deny","effect":"Allow","Action":"route53:*","Resource":"*"}]}',
+                                    "duplicate keys (case-insensitive)"),
+            "not json": ("not json", "is not valid JSON"),
+            "no statement": ('{"Version": "2012-10-17"}', "has no Statement"),
+        }
+        for kind in ("plan", "apply"):
+            for case, (document, named) in cases.items():
+                with self.subTest(f"{kind}: {case}"):
+                    stacks, net = self.no_consumer()
+                    net[f"aws-iam-role/dns-{kind}-dev"]["vars"]["policy_documents"] = [document]
+                    errors = self.errors(stacks)
+                    self.assertEqual(len(errors), 1, errors)
+                    self.assertIn(f"net: aws-iam-role/dns-{kind}-dev: the {kind} role ", errors[0])
+                    self.assertIn("policy_documents[0] ", errors[0])
+                    self.assertIn(named, errors[0])
+        condition = {"ForAllValues:StringEquals": {check_domains.RECORD_NAMES_KEY: [DEV], check_domains.RECORD_TYPES_KEY: ["NS"]}}
+        self.assertEqual(check_domains.document_statements(json.dumps({"Statement": {"Effect": "Allow", "Condition": condition}}))[1],
+                         None)
+
     def test_role_name_suffix_is_its_kind_and_stage(self):
         for key, name in (("dns-apply-dev", "dns-apply-dev-dns-plan-dev"), ("dns-plan-dev", "dns-plan-prod")):
             with self.subTest(name):
@@ -1030,12 +1056,20 @@ class VendoredSigningTest(unittest.TestCase):
                 elif case == "disabled":
                     net["aws-iam-role/dns-plan-dev"]["metadata"]["enabled"] = False
                 elif case == "other stage":
+                    # A disabled dev consumer keeps dev a delegated stage, so the dev roles stay valid.
+                    stacks["dev2"] = {"components": {"terraform": {"aws-dns-delegated": copy.deepcopy(delegated)}}}
+                    stacks["dev2"]["components"]["terraform"]["aws-dns-delegated"]["metadata"]["enabled"] = False
                     delegated["settings"]["context"]["stage"] = "staging"
                 else:
                     del delegated["settings"]["dns"]
                 errors = self.errors(stacks)
-                self.assertEqual(len(errors), 1 if case in ("missing", "disabled") else len(errors), errors)  # other cases also lose the apply role
                 self.assertIn("is not deployable: this stage's CI plans could not read the apex zone", errors[0])
+                if case in ("missing", "disabled"):
+                    self.assertEqual(len(errors), 1, errors)
+                    continue
+                # Another stage or no settings.dns.stack also loses the apply role behind the template.
+                self.assertEqual(len(errors), 2, errors)
+                self.assertIn(f"is not the ARN of aws-iam-role/dns-apply-{'staging' if case == 'other stage' else 'dev'}", errors[1])
 
     def test_zone_ids_readers_follow_an_external_zone(self):
         # dns zone_ids maps external_zones keys too: acm keeps reading network/main .zone_ids.main.

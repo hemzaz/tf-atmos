@@ -567,11 +567,42 @@ def as_list(value) -> list:
     return [value] if isinstance(value, str) else [v for v in value or [] if isinstance(v, str)] if isinstance(value, list) else []
 
 
+# The IAM policy elements, exactly: aws_iam_policy_document (override_policy_documents, iam-role 0.23.0's
+# path for policy_documents) decodes JSON keys case-insensitively, last match winning, so a
+# "statement"/"effect" key or a case-only duplicate means something else to Terraform than to json.loads.
+IAM_ELEMENTS = {"Version", "Id", "Statement", "Sid", "Effect", "Action", "NotAction", "Resource", "NotResource",
+                "Principal", "NotPrincipal", "Condition"}
+
+
+def unique_keys(pairs: list) -> dict:
+    """json.loads object_pairs_hook: an object with a duplicate key, by case too, is invalid."""
+    folded = [key.casefold() for key, _ in pairs]
+    if len(set(folded)) != len(folded):
+        raise ValueError(f"duplicate keys (case-insensitive) in {sorted(key for key, _ in pairs)}")
+    return dict(pairs)
+
+
+def document_statements(document) -> tuple[list[dict], Optional[str]]:
+    """A policy_documents entry's statements, or the reason it is not a strict IAM JSON document."""
+    try:
+        parsed = json.loads(document, object_pairs_hook=unique_keys) if isinstance(document, str) else None
+    except ValueError as error:
+        return [], f"is not valid JSON with unique keys ({error})"
+    found = parsed.get("Statement") if isinstance(parsed, dict) else None
+    found = [found] if isinstance(found, dict) else found if isinstance(found, list) else []
+    bad = sorted({key for element in [parsed, *found] if isinstance(element, dict) for key in element if key not in IAM_ELEMENTS})
+    if bad:
+        return [], f"has keys {bad} that are not IAM elements (Terraform reads keys in any case)"
+    if not found or not all(isinstance(s, dict) for s in found):
+        return [], "has no Statement object or list of objects"
+    return found, None
+
+
 def policy_statements(instance: dict) -> list[dict]:
     """An aws-iam-role instance's policy statements in IAM JSON form.
 
     From policy_statements (aws-iam-role's YAML form) and policy_documents (JSON strings); a
-    document that is not JSON has none.
+    document that is not strict IAM JSON (document_statements) has none here and fails DNS roles.
     """
     variables = instance.get("vars") or {}
     statements = [
@@ -580,12 +611,7 @@ def policy_statements(instance: dict) -> list[dict]:
         for s in dicts(variables.get("policy_statements")).values()
     ]
     for document in variables.get("policy_documents") or []:
-        try:
-            found = json.loads(document).get("Statement") if isinstance(document, str) else None
-        except (ValueError, AttributeError):
-            continue
-        found = [found] if isinstance(found, dict) else found or []
-        statements += [s for s in found if isinstance(s, dict)]
+        statements += document_statements(document)[0]
     return statements
 
 
@@ -808,6 +834,8 @@ def dns_role_errors(stacks: dict) -> list[str]:
                 errors.append(f"{where}: its role name {name!r} must end with dns-{kind}-{stage}, its kind and stage")
                 continue
             problems = trust_errors(role, account_id) + widening_errors(role, account_id, kind)
+            problems += [f"policy_documents[{i}] {p}" for i, d in enumerate((role.get("vars") or {}).get("policy_documents") or [])
+                         for p in [document_statements(d)[1]] if p]
             if kind == "plan" and write_actions(role):
                 problems.append(f"allows {', '.join(write_actions(role))}: a plan role reads Route 53 only (Get*/List*)")
             domain = ((role.get("settings") or {}).get("environment") or {}).get("domain_name")
@@ -872,8 +900,6 @@ def vendored_dns_errors(stacks: dict) -> list[str]:
                 errors.append(f"{where}: the delegation role {arn} is not this stage account's ({account_id}): "
                               f"its settings.dns.delegated_stage is {stage_account(role, stages)[0]!r}")
     return errors + dns_role_errors(stacks) + private_zone_errors(stacks)
-
-
 
 
 def query_log_suffix(variables: dict) -> Optional[str]:
