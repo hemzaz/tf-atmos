@@ -693,7 +693,8 @@ def signed_stacks():
         "policy_statements": {"ReadZones": {"effect": "Allow", "actions": ["route53:ListHostedZones"], "resources": ["*"]}},
         "policy_documents": [write_document(DEV)],
     })
-    role["settings"] = {"environment": {"account_id": NET_ID}}
+    role["settings"] = {"environment": {"account_id": NET_ID, "domain_name": SVC}, "context": {"tenant": "fnx"},
+                        "dns": {"delegated_stage": "dev"}, "account_map": {"full_account_map": {"network": NET_ID, "dev": DEV_ID}}}
     plan = copy.deepcopy(role)
     plan["vars"].update(name="dns-plan-dev", policy_documents=None, assume_role_conditions=[
         {"test": "ArnLike", "variable": "aws:PrincipalArn", "values": [f"arn:aws:iam::{DEV_ID}:role/fnx-*-ci-plan"]}])
@@ -801,7 +802,7 @@ class VendoredSigningTest(unittest.TestCase):
                 stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["policy_documents"] = [document]
                 errors = self.errors(stacks)
                 self.assertEqual(len(errors), 1, errors)
-                self.assertIn(f"the delegation role {ROLE} {named}", errors[0])
+                self.assertIn(f"the apply role {ROLE} {named}", errors[0])
 
     def test_role_trusting_another_account_fails(self):
         stacks = signed_stacks()
@@ -813,8 +814,75 @@ class VendoredSigningTest(unittest.TestCase):
         role["principals"] = {"AWS": ["*"]}
         self.assertIn("trusts AWS *", self.errors(stacks)[0])
         stacks = signed_stacks()
-        del stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["settings"]["environment"]
-        self.assertIn("account id is unknown", self.errors(stacks)[0])
+        stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["settings"]["environment"]["account_id"] = "444444444444"
+        self.assertEqual(self.errors(stacks), [f"dev: aws-dns-delegated: the delegation role {ROLE} is not this stage account's "
+                                               "(444444444444): its settings.dns.delegated_stage is 'dev'"])
+
+    def no_consumer(self):
+        stacks = signed_stacks()
+        del stacks["dev"]
+        return stacks, stacks["net"]["components"]["terraform"]
+
+    def test_dns_roles_are_checked_without_a_consumer(self):
+        """#572 review: the E6b flip enables the roles before the consumers, and ci-plan may assume any *-dns-plan-<stage>."""
+        stacks, net = self.no_consumer()
+        self.assertEqual(self.errors(stacks), [])
+        net["aws-iam-role/dns-plan-dev"]["vars"]["policy_documents"] = [write_document(DEV)]
+        errors = self.errors(stacks)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("net: aws-iam-role/dns-plan-dev: the plan role", errors[0])
+        self.assertIn("allows route53:ChangeResourceRecordSets", errors[0])
+        stacks, net = self.no_consumer()
+        net["aws-iam-role/rogue"] = rogue = copy.deepcopy(net["aws-iam-role/dns-apply-dev"])
+        rogue["vars"]["name"] = "x-dns-plan-dev"
+        errors = self.errors(stacks)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("net: aws-iam-role/rogue: a DNS role must be the instance aws-iam-role/dns-<plan|apply>-<stage>", errors[0])
+
+    def test_dns_role_stage_must_be_a_workload_account(self):
+        for stage in (None, "network", "qa"):
+            with self.subTest(stage):
+                stacks, net = self.no_consumer()
+                net["aws-iam-role/dns-plan-dev"]["settings"]["dns"]["delegated_stage"] = stage
+                net["aws-iam-role/dns-plan-dev"]["metadata"]["enabled"] = False  # disabled instances too
+                errors = self.errors(stacks)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"settings.dns.delegated_stage {stage!r} is not a workload account", errors[0])
+
+    def test_plan_role_trust_stays_keyed_to_the_stage_account(self):
+        org = {"test": "StringEquals", "variable": "aws:PrincipalOrgID", "values": ["o-abc"]}
+        cases = {
+            "org-wide": lambda v: v.update(principals={"AWS": ["*"]}, assume_role_conditions=v["assume_role_conditions"] + [org]),
+            "two accounts": lambda v: v["principals"]["AWS"].append(f"arn:aws:iam::{NET_ID}:root"),
+            "the network account": lambda v: v.update(principals={"AWS": [f"arn:aws:iam::{NET_ID}:root"]}),
+        }
+        for case, change in cases.items():
+            with self.subTest(case):
+                stacks, net = self.no_consumer()
+                change(net["aws-iam-role/dns-plan-dev"]["vars"])
+                errors = self.errors(stacks)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"outside account {DEV_ID}", errors[0])
+
+    def test_trust_is_pinned_to_the_tenant(self):
+        for key, value in (("dns-plan-dev", f"arn:aws:iam::{DEV_ID}:role/*-ci-plan"),
+                           ("dns-apply-dev", f"arn:aws:iam::{DEV_ID}:role/other-ue1-dev-ci-apply")):
+            with self.subTest(key):
+                stacks, net = self.no_consumer()
+                net[f"aws-iam-role/{key}"]["vars"]["assume_role_conditions"][0]["values"][0] = value
+                errors = self.errors(stacks)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"lets aws:PrincipalArn {value} assume it: only {DEV_ID}'s <tenant>-*-ci-", errors[0])
+
+    def test_private_zone_in_the_dns_stack_fails(self):
+        stacks = signed_stacks()
+        stacks["net"]["components"]["terraform"]["network/primary"]["vars"]["zones"] = {
+            "internal": {"name": f"internal.{SVC}", "vpc_associations": ["vpc-1"]}}
+        errors = self.errors(stacks)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(f"net: network/primary: zone internal.{SVC} is private, in settings.dns.stack", errors[0])
+        stacks["net"]["components"]["terraform"]["network/primary"]["vars"]["zones"]["internal"]["vpc_associations"] = []
+        self.assertEqual(self.errors(stacks), [])
 
     def test_role_widening_inputs_fail(self):
         """#471 round 4: aws-iam-role inputs beyond principals and the policies must not widen the role."""
@@ -831,7 +899,7 @@ class VendoredSigningTest(unittest.TestCase):
                 stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"][key] = value
                 errors = self.errors(stacks)
                 self.assertEqual(len(errors), 1, errors)
-                self.assertIn(f"the delegation role {ROLE} {named}", errors[0])
+                self.assertIn(f"the apply role {ROLE} {named}", errors[0])
         stacks = signed_stacks()
         role = stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]
         role.update(managed_policy_arns=[], github_oidc_provider_enabled=False, assume_role_policy=None)
@@ -860,7 +928,7 @@ class VendoredSigningTest(unittest.TestCase):
                 stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["assume_role_conditions"] = conditions
                 errors = self.errors(stacks)
                 self.assertEqual(len(errors), 1, errors)
-                self.assertIn(f"the delegation role {ROLE} ", errors[0])
+                self.assertIn(f"the apply role {ROLE} ", errors[0])
                 self.assertIn(named, errors[0])
         stacks = signed_stacks()
         stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]["assume_role_conditions"].append(
@@ -896,7 +964,7 @@ class VendoredSigningTest(unittest.TestCase):
             with self.subTest(case):
                 errors = self.plan_errors(change)
                 self.assertEqual(len(errors), 1, errors)
-                self.assertIn(f"dev: aws-dns-delegated: the plan role {plan_role} ", errors[0])
+                self.assertIn(f"net: aws-iam-role/dns-plan-dev: the plan role {plan_role} ", errors[0])
                 self.assertIn(named, errors[0])
         deny = json.dumps({"Statement": [{"Effect": "Deny", "Action": "route53:*", "Resource": "*"}]})
         self.assertEqual(self.plan_errors(lambda v: v.update(policy_documents=[deny])), [])
@@ -951,9 +1019,8 @@ class VendoredSigningTest(unittest.TestCase):
         stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["vars"]["zone_config"][0]["subdomain"] = "qa"
         stacks["dev"]["components"]["terraform"]["network/main"]["vars"]["external_zones"]["main"]["name"] = f"qa.{SVC}"
         errors = self.errors(stacks)
-        self.assertEqual(len(errors), 2, errors)
+        self.assertEqual(len(errors), 1, errors)
         self.assertIn(f"zone qa.{SVC}: the delegation role {ROLE} does not allow it", errors[0])
-        self.assertIn(f"the delegation role {ROLE} also allows {DEV}", errors[1])
 
 
 class RoleArnTest(unittest.TestCase):

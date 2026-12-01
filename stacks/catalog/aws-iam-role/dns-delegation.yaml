@@ -20,10 +20,13 @@
 #   <stage>.<apex>. Trusted only by that stage's account, limited to its CI
 #   apply roles (<stack>-ci-apply) and OrganizationAccountAccessRole (the first
 #   deploy, before CI), never the CI plan roles.
-# check-domains.py fails an enabled aws-dns-delegated whose stage lacks either
-# role, a plan role with any write or another principal, or an apply role that
-# trusts another account, allows any other name or lacks the apply-only limit,
-# and either role setting managed_policy_arns, assume_role_policy or an OIDC trust.
+# check-domains.py checks every role on its own (ci-plan may assume any
+# *-dns-plan-<stage>, catalog/aws-iam-role/ci): a plan role with any write or
+# another principal, an apply role that allows any other name or lacks the
+# apply-only limit, either trusting another account or tenant or setting
+# managed_policy_arns, assume_role_policy or an OIDC trust, any other role named
+# *-dns-<kind>-*, and a private zone in this stack (ReadZones reads them all).
+# An enabled aws-dns-delegated also needs its stage's plan role deployable.
 #
 # An instance names its stage once, settings.dns.delegated_stage; the abstracts
 # derive the rest. Disabled until the apex and account IDs are real (preflight:
