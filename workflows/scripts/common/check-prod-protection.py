@@ -34,8 +34,10 @@ stage prod the master branch only (owner decision D3: no pull_request, so PR-con
 code never reads prod state); no role sets eks_oidc_provider_enabled (an EKS IRSA trust
 merged into the GitHub one); ci-plan's permissions are an allow-list (pull-request code
 assumes it): managed_policy_arns only ReadOnlyAccess, policy_statements only
-AssumeStateReadRoles (Allow sts:AssumeRole on the stage's ...-read-role ARNs, nothing else),
-no policy_documents; the Lambda package uploader's (ci-lambda-uploader,
+AssumeStateReadRoles (Allow sts:AssumeRole on the stage's ...-read-role ARNs, nothing else)
+and AssumeDnsPlanRole (Allow sts:AssumeRole on exactly
+arn:aws:iam::<settings.account_map network account>:role/*-dns-plan-<own stage>), no
+policy_documents; the Lambda package uploader's (ci-lambda-uploader,
 stacks/catalog/aws-iam-role/lambda-uploader.yaml, E6a5) are one too: no managed_policy_arns or
 policy_statements, one policy_documents entry of exactly its four statements (conditional
 PutObject, GetObject and ListBucket on one <...>-lambda-artifacts-<account id> bucket, and
@@ -105,6 +107,8 @@ BRANCH = re.compile(r"[A-Za-z0-9._/-]+")
 # assumes it, so anything beyond read-only plus its state read role is a write it must never hold.
 PLAN_READ_ONLY_POLICY = "arn:aws:iam::aws:policy/ReadOnlyAccess"
 PLAN_STATE_STATEMENT = "AssumeStateReadRoles"
+# Its stage's read-only DNS plan role in the network account (catalog/aws-iam-role/dns-delegation.yaml).
+PLAN_DNS_STATEMENT = "AssumeDnsPlanRole"
 # A state backend read role (<role_prefix>[-prod]-read-role); check-ci-state-roles.py pins the exact one.
 STATE_READ_ROLE = re.compile(r"arn:aws[a-z-]*:iam::[0-9]{12}:role/(?:[\w+=,.@-]+/)*[\w+=,.@-]+-read-role")
 # The Lambda package uploader (stacks/catalog/aws-iam-role/lambda-uploader.yaml): an application repo's
@@ -242,8 +246,10 @@ def check_ci_trust(stacks: dict) -> list[str]:
                                   "trust literally, or trust GitHub only through github_oidc_provider_enabled + "
                                   "trusted_github_repos on aws-iam-role/ci-*")
                 continue
-            stage = ((instance.get("settings") or {}).get("context") or {}).get("stage")
-            errors += ci_trust_errors(where, variables, stage, name)
+            settings = instance.get("settings") or {}
+            stage = (settings.get("context") or {}).get("stage")
+            network = ((settings.get("account_map") or {}).get("full_account_map") or {}).get("network")
+            errors += ci_trust_errors(where, variables, stage, name, network)
     return errors
 
 
@@ -288,8 +294,10 @@ def role_name_errors(where: str, name: str, instance: dict) -> list[str]:
             + ("" if name in CI_INSTANCES else " or the instance's vars.name")]
 
 
-def ci_trust_errors(where: str, variables: dict, stage: Optional[str], instance: str = "") -> list[str]:
-    """One GitHub-trusted role's findings (instance: its instance name, which fixes its kind)."""
+def ci_trust_errors(where: str, variables: dict, stage: Optional[str], instance: str = "",
+                    network: Optional[str] = None) -> list[str]:
+    """One GitHub-trusted role's findings (instance: its instance name, which fixes its kind; network: the
+    settings.account_map network account id)."""
     expected = CI_INSTANCES.get(instance)
     plan = expected == CI_PLAN_NAME or variables.get("name") == CI_PLAN_NAME
     uploader = expected == UPLOADER_NAME or variables.get("name") == UPLOADER_NAME
@@ -342,7 +350,7 @@ def ci_trust_errors(where: str, variables: dict, stage: Optional[str], instance:
                       "GitHub OIDC trust (a Kubernetes service account could assume it); remove it from the "
                       f"role's vars ({catalog})")
     if plan:
-        errors += plan_permission_errors(where, variables)
+        errors += plan_permission_errors(where, variables, stage, network)
     if uploader:
         errors += uploader_permission_errors(where, variables)
     return errors
@@ -412,8 +420,10 @@ def uploader_statements_ok(statements: Any, region: Any) -> bool:
     )
 
 
-def plan_permission_errors(where: str, variables: dict) -> list[str]:
-    """ci-plan holds only the allow-list: ReadOnlyAccess and the sts:AssumeRole on its stage read role."""
+def plan_permission_errors(where: str, variables: dict, stage: Optional[str] = None,
+                           network: Optional[str] = None) -> list[str]:
+    """ci-plan holds only the allow-list: ReadOnlyAccess, sts:AssumeRole on its stage read role and on its
+    stage's DNS plan role in the network account."""
     errors = []
     fix = "stacks/catalog/aws-iam-role/ci.yaml renders exactly that; drop the override"
     extra = sorted(str(arn) for arn in variables.get("managed_policy_arns") or [] if arn != PLAN_READ_ONLY_POLICY)
@@ -421,12 +431,15 @@ def plan_permission_errors(where: str, variables: dict) -> list[str]:
         errors.append(f"{where} managed_policy_arns attaches {extra}: the plan role, which pull-request code "
                       f"assumes, may attach only {PLAN_READ_ONLY_POLICY} ({fix})")
     statements = variables.get("policy_statements") or {}
-    for sid in sorted(set(statements) - {PLAN_STATE_STATEMENT}):
+    for sid in sorted(set(statements) - {PLAN_STATE_STATEMENT, PLAN_DNS_STATEMENT}):
         errors.append(f"{where} policy_statements.{sid} is not allowed: the plan role's own policy holds only "
-                      f"{PLAN_STATE_STATEMENT} ({fix})")
+                      f"{PLAN_STATE_STATEMENT} and {PLAN_DNS_STATEMENT} ({fix})")
     if PLAN_STATE_STATEMENT in statements:
         errors += state_statement_errors(f"{where} policy_statements.{PLAN_STATE_STATEMENT}",
                                          statements[PLAN_STATE_STATEMENT] or {}, fix)
+    if PLAN_DNS_STATEMENT in statements:
+        errors += dns_statement_errors(f"{where} policy_statements.{PLAN_DNS_STATEMENT}",
+                                       statements[PLAN_DNS_STATEMENT] or {}, stage, network, fix)
     if variables.get("policy_documents"):
         errors.append(f"{where} sets policy_documents: the plan role's own policy holds only policy_statements."
                       f"{PLAN_STATE_STATEMENT} ({fix})")
@@ -444,6 +457,19 @@ def state_statement_errors(where: str, statement: dict, fix: str) -> list[str]:
         return []
     return [f"{where} is {json.dumps(statement, sort_keys=True)}: it must be exactly effect Allow, actions "
             f"[\"sts:AssumeRole\"] and resources of the stage's state read role(s) (...-read-role) ({fix})"]
+
+
+def dns_statement_errors(where: str, statement: dict, stage: Optional[str], network: Optional[str],
+                         fix: str) -> list[str]:
+    """The DNS plan statement as the catalog renders it: Allow sts:AssumeRole on the one own-stage plan role."""
+    expected = f"arn:aws:iam::{network}:role/*-dns-plan-{stage}"
+    shape = {key: value for key, value in statement.items() if value is not None}
+    if (re.fullmatch(r"[0-9]{12}", str(network)) and re.fullmatch(r"[a-z0-9]+", str(stage))
+            and shape == {"effect": "Allow", "actions": ["sts:AssumeRole"], "resources": [expected]}):
+        return []
+    return [f"{where} is {json.dumps(statement, sort_keys=True)}: it must be exactly effect Allow, actions "
+            f"[\"sts:AssumeRole\"] and resources [{expected!r}], this stage's DNS plan role in the network "
+            f"account (settings.account_map.full_account_map.network, settings.context.stage) ({fix})"]
 
 
 def check_trails(stacks: dict) -> list[str]:
@@ -514,7 +540,7 @@ def main() -> int:
         f"across AZs and keeps {MIN_RETENTION_DAYS}+ days of snapshots; every prod cognito pool is "
         "deletion-protected; every GitHub-trusted role trusts exact, constrained subjects (apply roles a "
         "pinned branch, prod plan roles master only) with no EKS trust, and every plan role holds only "
-        "ReadOnlyAccess and its state read role; every trail keeps its key "
+        "ReadOnlyAccess, its state read role and its stage's DNS plan role; every trail keeps its key "
         "and its label"
     )
     return 0
