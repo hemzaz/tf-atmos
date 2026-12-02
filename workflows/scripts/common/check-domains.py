@@ -714,7 +714,8 @@ def widening_errors(role: dict, account_id: Optional[str], kind: str = "apply") 
     tenant = ((role.get("settings") or {}).get("context") or {}).get("tenant")
     errors = [text for key, text in WIDENING_INPUTS.items()
               if (flag_on(variables.get(key)) if key.endswith("_enabled") else
-                  bool(variables.get(key)) if key == "managed_policy_arns" else variables.get(key) is not None)]
+                  bool(variables.get(key)) if key in ("managed_policy_arns", "policy_name") else
+                  variables.get(key) is not None)]
     if not account_id:
         return errors
     conditions = [c for c in variables.get("assume_role_conditions") or []

@@ -981,7 +981,7 @@ class VendoredSigningTest(unittest.TestCase):
         stacks = signed_stacks()
         role = stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]
         role.update(managed_policy_arns=[], github_oidc_provider_enabled=False, assume_role_policy=None,
-                    policy_name=None)
+                    policy_name="")
         self.assertEqual(self.errors(stacks), [])
 
     def test_role_trusting_ci_plan_or_any_principal_fails(self):

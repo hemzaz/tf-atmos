@@ -27,6 +27,14 @@ def instance(component, stage="prod", **variables):
             "settings": {"context": {"stage": stage}}}
 
 
+def labelled(role, stage="prod"):
+    """A CI role with the vendored abstract's label context, so it resolves <tenant>-<prefix>-<stage>-<name>."""
+    role["settings"]["context"]["tenant"] = "fnx"
+    role["vars"]["context"] = {"tenant": "fnx", "environment": "ue1", "stage": stage,
+                               "label_order": ["tenant", "environment", "stage", "name", "attributes"]}
+    return role
+
+
 def stacks(**instances):
     return {"fnx-ue1-prod": {"components": {"terraform": instances}}}
 
@@ -117,8 +125,8 @@ class BooleanReadingTest(unittest.TestCase):
         self.assertEqual(errors(stacks(**{"rds/off": off})), [])
 
     def test_a_rendered_true_github_oidc_enabled_is_read_as_true(self):
-        role = instance("aws-iam-role", name="ci-apply", github_oidc_provider_enabled="true",
-                        trusted_github_repos=["hemzaz/tf-atmos:master"])
+        role = labelled(instance("aws-iam-role", name="ci-apply", github_oidc_provider_enabled="true",
+                                 trusted_github_repos=["hemzaz/tf-atmos:master"]))
         self.assertEqual(check_prod_protection.check_ci_trust(
             {"fnx-ue1-prod": {"components": {"terraform": {"aws-iam-role/ci-apply": role}}}}), [])
 
@@ -235,9 +243,8 @@ class CiTrustTest(unittest.TestCase):
                      "resources": [f"arn:aws:iam::{self.NETWORK}:role/fnx-*-dns-plan-{stage}"]}
         statement.update(change)
         role = self.plan(stage, policy_statements=dict(copy.deepcopy(self.STATE_READ), AssumeDnsPlanRole=statement))
-        role["settings"]["context"]["tenant"] = "fnx"
         role["settings"]["account_map"] = {"full_account_map": {"network": self.NETWORK, stage: "222222222222"}}
-        return role
+        return labelled(role, stage)
 
     def test_catalog_dns_plan_statement_passes(self):
         for stage in ("dev", "staging", "prod"):
@@ -330,6 +337,45 @@ class CiTrustTest(unittest.TestCase):
                 for unset in ("", None):
                     self.assertEqual(self.found(self.role(kind, policy_name=unset)), [])
         self.assert_one(self.found(self.uploader(policy_name="x"), stage="dev"), "sets policy_name 'x'")
+
+    def test_truncating_id_length_limit_on_a_protected_role_fails(self):
+        """#575 review: module.this.id honours id_length_limit, module.role_name does not: 16 names the policy
+        fnx-ue1-de-<hash> for the role fnx-ue1-dev-ci-plan, outside aws-scp's protected policy/ patterns."""
+        dns = labelled(instance("aws-iam-role", stage="dev", name="dns-plan-dev"), "dev")
+        roles = {"aws-iam-role/ci-plan": labelled(self.plan(), "dev"),
+                 "aws-iam-role/ci-apply": labelled(self.role("apply", stage="dev"), "dev"),
+                 "aws-iam-role/dns-plan-dev": dns,
+                 "aws-iam-role/dns-apply-dev": dict(copy.deepcopy(dns), vars=dict(dns["vars"], name="dns-apply-dev"))}
+        for name, role in roles.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.found_as({name: role}), [])
+                for limit in (16, "16"):
+                    self.assert_one(self.found_as({name: dict(role, vars=dict(role["vars"], id_length_limit=limit))}),
+                                    "sets id_length_limit 16, under its id 'fnx-ue1-dev-")
+                context = dict(role["vars"]["context"], id_length_limit=16)
+                self.assert_one(self.found_as({name: dict(role, vars=dict(role["vars"], context=context))}),
+                                "would truncate its policy's name but not the role's")
+                for fits in (0, "0", 64, None):
+                    self.assertEqual(self.found_as({name: dict(role, vars=dict(role["vars"], id_length_limit=fits))}), [])
+                self.assert_one(self.found_as({name: dict(role, vars=dict(role["vars"], id_length_limit="x"))}),
+                                "sets id_length_limit 'x', not a number")
+        other = labelled(instance("aws-iam-role", stage="dev", name="app", id_length_limit=8), "dev")
+        self.assertEqual(self.found_as({"aws-iam-role/app": other}), [])
+
+    def test_ci_role_name_outside_the_scp_pattern_fails(self):
+        """#575 review LOW: aws-scp protects role/<tenant>-*-ci-<kind>; use_fullname false or attributes escape it."""
+        for kind in ("plan", "apply"):
+            role = labelled(self.plan() if kind == "plan" else self.role(kind, stage="dev"), "dev")
+            name = f"aws-iam-role/ci-{kind}"
+            with self.subTest(kind=kind):
+                self.assertEqual(self.found_as({name: role}), [])
+                for change, resolved in (({"use_fullname": False}, f"ci-{kind}"),
+                                         ({"attributes": ["x"]}, f"fnx-ue1-dev-ci-{kind}-x")):
+                    self.assert_one(self.found_as({name: dict(role, vars=dict(role["vars"], **change))}),
+                                    f"resolves the role name {resolved!r}, outside 'fnx-*-ci-{kind}'")
+                no_tenant = copy.deepcopy(role)
+                del no_tenant["settings"]["context"]["tenant"]
+                self.assert_one(self.found_as({name: no_tenant}), "outside 'None-*-ci-")
 
     def test_uploader_rejects_boundary_instance_profile_and_session_duration(self):
         for bad, fragment in ((dict(permissions_boundary="arn:aws:iam::1:policy/b"), "sets permissions_boundary"),
@@ -509,11 +555,12 @@ class CiTrustTest(unittest.TestCase):
 
     def test_renamed_plan_role_keeps_its_rules(self):
         # The same bypass on ci-plan (E6a4): a renamed plan role with write access.
-        renamed = self.plan(name="ci-read", managed_policy_arns=[self.ADMIN])
+        renamed = labelled(self.plan(name="ci-read", managed_policy_arns=[self.ADMIN]), "dev")
         found = self.found_as({"aws-iam-role/ci-plan": renamed})
-        self.assertEqual(len(found), 2, found)
-        self.assertIn("it must stay 'ci-plan'", found[0])
-        self.assertIn("managed_policy_arns attaches", found[1])
+        self.assertEqual(len(found), 3, found)
+        self.assertIn("resolves the role name 'fnx-ue1-dev-ci-read', outside 'fnx-*-ci-plan'", found[0])
+        self.assertIn("it must stay 'ci-plan'", found[1])
+        self.assertIn("managed_policy_arns attaches", found[2])
 
     def test_uploader_without_github_trust_keeps_its_rules(self):
         # Review MEDIUM-2: OIDC flag off plus a hand-written trust or principals and an extra statement.
@@ -585,7 +632,10 @@ class CiTrustTest(unittest.TestCase):
         for limit in ({}, {"id_length_limit": 64}, {"id_length_limit": "32"}):
             with self.subTest(limit=limit):
                 found = self.found_as({"aws-iam-role/lambda-uploader": self.uploader(context=long_context, **limit)})
-                self.assert_one(found, "no longer be the ARN CI and the state backend derive")
+                self.assertEqual(len(found), 1 + bool(limit), found)
+                self.assertIn("no longer be the ARN CI and the state backend derive", found[0])
+                if limit:
+                    self.assertIn("would truncate its policy's name but not the role's", found[1])
 
     def test_uploader_kms_via_another_region_fails(self):
         # Review LOW-1: kms:ViaService pinned to the role's own region.
