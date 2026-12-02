@@ -4,6 +4,8 @@
 # nothing else loads this profile, and it holds no default or required identity.
 # House deviation: Cloud Posse writes one identity per stack with a literal ARN; here the
 # ARN is the derive step's output, passed through env (check-auth-defaults enforces it).
+# dns-primary (E4f, key settings.dns.profile): CP's providers-dns-primary `profile`, chained from ci into
+# the network DNS role of the job's kind (the derive's dns_arn), used where a DNS consumer sets `required`.
 auth:
   providers:
     github-oidc:
@@ -17,4 +19,11 @@ auth:
         provider: github-oidc
       principal:
         assume_role: !env ATMOS_CI_ROLE_ARN
+        region: !env ATMOS_CI_REGION us-east-1
+    dns-primary:
+      kind: aws/assume-role
+      via:
+        identity: ci
+      principal:
+        assume_role: !env ATMOS_CI_DNS_ROLE_ARN
         region: !env ATMOS_CI_REGION us-east-1

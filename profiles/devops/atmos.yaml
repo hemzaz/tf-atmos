@@ -8,3 +8,12 @@ auth:
   identities:
     fnx-dev/AdministratorAccess:
       default: true
+    # A DNS consumer's network-account identity (E4f0 D1, key settings.dns.profile), account by name, never ID.
+    dns-primary:
+      kind: aws/permission-set
+      via:
+        provider: fnx-sso
+      principal:
+        name: AdministratorAccess
+        account:
+          name: fnx-network
