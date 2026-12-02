@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print the CI role ARN and region of stack $STACK (and append arn=<ARN> and region=<region> to $GITHUB_OUTPUT when set).
+"""Print the CI role ARN and region of stack $STACK (and append arn=, region= and dns_arn= to $GITHUB_OUTPUT when set).
 
   --kind apply (default)  terraform-cd.yml
   --kind plan             terraform-ci.yml plans, drift-detection.yml, disaster-recovery.yml
@@ -21,6 +21,14 @@ changes need no edit here; account_id() is the one lookup. check-ci-state-roles.
 the backend's trusted ARNs with this module, so there is one copy of the name.
 The region is the stack's own vars.region (stack_region()), the region its resources live in: CI
 signs in through it, so an EU stack's STS AssumeRoleWithWebIdentity event stays in an EU region.
+With $COMPONENT set to a DNS consumer (is_dns_consumer(): an aws-dns-delegated, or a house dns whose
+aws.dns_account assumes a role), it also derives dns_arn, the ARN of the network account's
+aws-iam-role/dns-<kind>-<stage> in settings.dns.stack (catalog/aws-iam-role/dns-delegation), by the
+same account_id() and role_name(): the role the dns-primary identity assumes (E4f). That role missing or
+disabled fails here, with the instance to enable, not later as Terraform's "failed to get shared config
+profile". Otherwise (no COMPONENT, any other component, every EU stack and lane) dns_arn is empty.
+dns_arn goes to stderr and $GITHUB_OUTPUT only: stdout stays the one CI ARN line. check-domains.py
+holds every enabled consumer to the same derivation, so CI never meets the error on a passing tree.
 """
 import argparse
 import json
@@ -217,6 +225,64 @@ def stack_region(ci: dict) -> str:
     return region
 
 
+def is_dns_consumer(module: str, instance: dict) -> bool:
+    """Whether a deployable instance signs in to the network account's DNS roles: an aws-dns-delegated (aws.primary)
+    or a house dns whose aws.dns_account assumes a role (dns_account_assume_role_arn, provider.tf)."""
+    if not is_deployable(instance):
+        return False
+    return module == "aws-dns-delegated" or (module == "dns" and bool((instance.get("vars") or {}).get("dns_account_assume_role_arn")))
+
+
+def dns_role_ref(consumer: dict, kind: str) -> tuple:
+    """(settings.dns.stack, aws-iam-role/dns-<kind>-<settings.context.stage>): a DNS consumer's role of this kind
+    (stacks/catalog/aws-iam-role/dns-delegation.yaml), in the stack settings.dns.stack names."""
+    settings = consumer.get("settings") or {}
+    stage = (settings.get("context") or {}).get("stage")
+    return (settings.get("dns") or {}).get("stack"), f"aws-iam-role/dns-{kind}-{stage}"
+
+
+def dns_role_arn(role) -> str:
+    """The ARN of a deployable aws-iam-role/dns-<kind>-<stage> instance, named as role_arn() names the CI roles
+    (account_id() and role_name()); ValueError when it is missing, disabled or not nameable."""
+    if not role or not is_deployable(role):
+        raise ValueError("missing or disabled")
+    if not uses_fullname(role) or (role.get("vars") or {}).get("path", "/") not in (None, "/"):
+        raise ValueError("not named by its null-label id at path /")
+    arn = f"arn:aws:iam::{account_id(role)}:role/{role_name(role)}"
+    if not ARN.fullmatch(arn):
+        raise ValueError(f"resolved an invalid role ARN {arn!r}")
+    return arn
+
+
+def describe(component: str, stack: str):
+    """`atmos describe component` of one instance (offline), or None when it has none."""
+    try:
+        return json.loads(subprocess.check_output(
+            ["atmos", "describe", "component", component, "-s", stack,
+             "--process-functions=false", "--provenance=false", "--format", "json"]))
+    except subprocess.CalledProcessError:
+        return None
+
+
+def dns_arn_of(stack: str, component: str, kind: str) -> str:
+    """$COMPONENT's DNS role ARN of this kind when it is a DNS consumer, else "" (no COMPONENT, another component,
+    and so every EU stack and lane, which hold none); ValueError, an actionable message, when its role is unusable."""
+    if not component:
+        return ""
+    consumer = describe(component, stack)
+    if consumer is None:
+        raise ValueError(f"no {component} instance (atmos describe failed)")
+    if not is_dns_consumer(consumer.get("component") or component, consumer):
+        return ""
+    dns_stack, name = dns_role_ref(consumer, kind)
+    role = describe(name, dns_stack) if isinstance(dns_stack, str) and dns_stack else None
+    try:
+        return dns_role_arn(role)
+    except (KeyError, ValueError) as error:
+        raise ValueError(f"{component} needs {name} in {dns_stack} (enabled; settings.dns.stack): {error}. "
+                         "Enable that instance (catalog/aws-iam-role/dns-delegation) before the consumer") from None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--kind", choices=KINDS, default="apply")
@@ -225,23 +291,22 @@ def main() -> int:
     if not stack:
         print("STACK is required", file=sys.stderr)
         return 1
-    try:
-        ci = json.loads(subprocess.check_output(
-            ["atmos", "describe", "component", INSTANCES[kind], "-s", stack,
-             "--process-functions=false", "--provenance=false", "--format", "json"]))
-    except subprocess.CalledProcessError:
+    ci = describe(INSTANCES[kind], stack)
+    if ci is None:
         print(f"::error::{stack}: no {INSTANCES[kind]} instance (atmos describe failed)")
         return 1
     try:
         arn = role_arn(ci, kind)
         region = stack_region(ci)
+        dns_arn = dns_arn_of(stack, os.environ.get("COMPONENT", ""), kind)
     except (KeyError, ValueError) as error:
         print(f"::error::{stack}: {error}")
         return 1
-    print(f"{stack}: {arn}")  # scripts/check-stack-samples.sh reads the ARN after ": "
+    print(f"{stack}: {arn}", flush=True)  # scripts/check-stack-samples.sh reads the ARN after ": "
+    print(f"{stack}: dns_arn={dns_arn}", file=sys.stderr)
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write(f"arn={arn}\nregion={region}\n")
+            out.write(f"arn={arn}\nregion={region}\ndns_arn={dns_arn}\n")
     return 0
 
 

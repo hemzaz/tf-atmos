@@ -1071,6 +1071,37 @@ class VendoredSigningTest(unittest.TestCase):
                 self.assertEqual(len(errors), 2, errors)
                 self.assertIn(f"is not the ARN of aws-iam-role/dns-apply-{'staging' if case == 'other stage' else 'dev'}", errors[1])
 
+    def test_template_is_the_derived_apply_arn(self):
+        """E4f3: aws.primary's role is the derive's apply dns_arn (ci-apply-role-arn.py), one name rule."""
+        stacks = signed_stacks()
+        delegated = stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]
+        for kind in check_domains.ci_apply_role_arn.KINDS:
+            _, role, derived = check_domains.stage_role(stacks, delegated, kind)
+            self.assertEqual(derived, ROLE.replace("apply", kind))
+            self.assertEqual(derived, check_domains.ci_apply_role_arn.dns_role_arn(role))
+
+    def test_enabled_consumer_with_a_disabled_apply_role_fails(self):
+        stacks = signed_stacks()
+        stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["metadata"]["enabled"] = "false"
+        self.assertEqual(self.errors(stacks), [
+            f"dev: aws-dns-delegated: account_map.iam_role_arn_templates.dns-delegation '{ROLE}' is not the ARN of "
+            "aws-iam-role/dns-apply-dev in settings.dns.stack 'net', deployable (derived dns_arn None): aws.primary must "
+            "assume this stage's apply role"])
+
+    def test_house_dns_consumer_needs_both_roles(self):
+        """A house dns whose aws.dns_account assumes a role is a consumer too: the derive gives it a dns_arn per kind."""
+        stacks = signed_stacks()
+        main = stacks["dev"]["components"]["terraform"]["network/main"]
+        main["settings"] = copy.deepcopy(stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["settings"])
+        main["vars"]["dns_account_assume_role_arn"] = ROLE
+        self.assertEqual(self.errors(stacks), [])
+        stacks["net"]["components"]["terraform"]["aws-iam-role/dns-plan-dev"]["metadata"]["enabled"] = False
+        errors = [e for e in self.errors(stacks) if "network/main" in e]
+        self.assertEqual(errors, ["dev: network/main: aws-iam-role/dns-plan-dev in settings.dns.stack 'net' is not deployable: "
+                                  "the CI derive has no plan dns_arn for its aws.dns_account"])
+        main["metadata"]["enabled"] = False
+        self.assertEqual([e for e in self.errors(stacks) if "network/main" in e], [])
+
     def test_zone_ids_readers_follow_an_external_zone(self):
         # dns zone_ids maps external_zones keys too: acm keeps reading network/main .zone_ids.main.
         reader = "!terraform.state network/main .zone_ids.main"

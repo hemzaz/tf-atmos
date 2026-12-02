@@ -58,10 +58,12 @@ dns instance of its stack with dnssec_enabled (and the instance's dnssec_enabled
 enable_query_logging, and no zone of an instance. Those instances, and aws-iam-role, run without
 account-map (Cloud Posse Evolution 4): account_map_enabled false. A deployable aws-dns-delegated
 then assumes account_map.iam_role_arn_templates["dns-delegation"] as aws.primary, which must be
-the ARN of the deployable aws-iam-role/dns-apply-<settings.context.stage> in settings.dns.stack,
-of this stage's account, whose policy lets it write the zone's NS records
-(route53:ChangeResourceRecordSetsNormalizedRecordNames, counted from Allow statements only), and its
-CI plans' aws-iam-role/dns-plan-<stage> there must be deployable.
+the ARN of the deployable aws-iam-role/dns-apply-<settings.context.stage> in settings.dns.stack
+as ci-apply-role-arn.py derives it (dns_arn, kind apply), of this stage's account, whose policy lets
+it write the zone's NS records (route53:ChangeResourceRecordSetsNormalizedRecordNames, counted from
+Allow statements only), and its CI plans' aws-iam-role/dns-plan-<stage> there must be deployable. A
+deployable house dns whose aws.dns_account assumes a role (dns_account_assume_role_arn) needs both
+kinds' roles deployable too: the derive fails otherwise.
 Every DNS role is checked on its own, consumer or not: a non-abstract aws-iam-role/dns-* instance, or a
 deployable aws-iam-role named *-dns-<plan|apply>-* in any case, must be aws-iam-role/dns-<kind>-<stage>
 whose role name ends with dns-<kind>-<stage>, with settings.dns.delegated_stage the stage of an
@@ -739,15 +741,17 @@ def write_actions(role: dict) -> list[str]:
     return sorted(found)
 
 
-def stage_role(stacks: dict, consumer: dict, kind: str) -> tuple[str, Optional[dict]]:
+def stage_role(stacks: dict, consumer: dict, kind: str) -> tuple[str, Optional[dict], Optional[str]]:
     """A DNS consumer's aws-iam-role/dns-<kind>-<settings.context.stage> in its settings.dns.stack: (where, the
-    instance when deployable)."""
-    settings = consumer.get("settings") or {}
-    stack, stage = (settings.get("dns") or {}).get("stack"), (settings.get("context") or {}).get("stage")
-    name = f"aws-iam-role/dns-{kind}-{stage}"
+    instance when deployable, and the dns_arn ci-apply-role-arn.py derives for it, None where the derive fails)."""
+    stack, name = ci_apply_role_arn.dns_role_ref(consumer, kind)
     terraform = (stacks.get(stack) or {}).get("components", {}).get("terraform", {}) if isinstance(stack, str) else {}
     role = terraform.get(name)
-    return f"{name} in settings.dns.stack {stack!r}", role if role and check_dependencies.is_deployable(role) else None
+    try:
+        arn = ci_apply_role_arn.dns_role_arn(role)
+    except (KeyError, ValueError):
+        arn = None
+    return f"{name} in settings.dns.stack {stack!r}", role if arn else None, arn
 
 
 # A DNS role's name (ci-plan may assume any <network account>:role/*-dns-plan-<stage>, catalog/aws-iam-role/ci):
@@ -872,9 +876,14 @@ def vendored_dns_errors(stacks: dict) -> list[str]:
         instances = stack.get("components", {}).get("terraform", {})
         for name, instance in sorted(instances.items()):
             module = check_dependencies.module_name(name, instance)
+            variables, where = instance.get("vars") or {}, f"{stack_name}: {name}"
+            if module == "dns" and ci_apply_role_arn.is_dns_consumer(module, instance):  # aws.dns_account
+                for kind in ci_apply_role_arn.KINDS:
+                    label, role, _ = stage_role(stacks, instance, kind)
+                    errors += [] if role else [f"{where}: {label} is not deployable: the CI derive has no {kind} dns_arn "
+                                               "for its aws.dns_account"]
             if not check_dependencies.is_deployable(instance) or module not in BYPASS_MODULES:
                 continue
-            variables, where = instance.get("vars") or {}, f"{stack_name}: {name}"
             if flag_on(variables.get("account_map_enabled", True)):
                 errors.append(f"{where}: account_map_enabled must be false (no account-map: Cloud Posse Evolution 4; "
                               "inherit the abstract account-map-bypass)")
@@ -883,14 +892,15 @@ def vendored_dns_errors(stacks: dict) -> list[str]:
             errors += [f"{where}: {p}" for p in (signer_of(stacks, stack_name, z, instances) for z in zones) if p]
             if module != DELEGATED:
                 continue
-            label, plan = stage_role(stacks, instance, "plan")
+            label, plan, _ = stage_role(stacks, instance, "plan")
             errors += [] if plan else [f"{where}: {label} is not deployable: this stage's CI plans could not read the apex zone"]
-            # aws.primary's role is exactly this stage's apply role, so dns_role_errors holds its trust and policy.
-            label, role = stage_role(stacks, instance, "apply")
+            # aws.primary's role is exactly this stage's apply role, the derive's apply dns_arn (ci-apply-role-arn.py),
+            # so dns_role_errors holds its trust and policy. The template goes with E4f5's move to dns-primary.
+            label, role, derived = stage_role(stacks, instance, "apply")
             arn = ((variables.get("account_map") or {}).get("iam_role_arn_templates") or {}).get(DELEGATION_ROLE_KEY)
-            if role is None or role_arn(role) != arn:
+            if role is None or derived != arn:
                 errors.append(f"{where}: account_map.iam_role_arn_templates.{DELEGATION_ROLE_KEY} {arn!r} is not the ARN "
-                              f"of {label}, deployable: aws.primary must assume this stage's apply role")
+                              f"of {label}, deployable (derived dns_arn {derived!r}): aws.primary must assume this stage's apply role")
                 continue
             allowed = record_names(role)
             errors += [f"{where}: zone {z.name}: the delegation role {arn} does not allow it in {RECORD_NAMES_KEY}"
