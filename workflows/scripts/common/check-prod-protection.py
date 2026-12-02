@@ -37,8 +37,8 @@ assumes it): managed_policy_arns only ReadOnlyAccess, policy_statements only
 AssumeStateReadRoles (Allow sts:AssumeRole on the stage's ...-read-role ARNs, nothing else)
 and AssumeDnsPlanRole (Allow sts:AssumeRole on exactly
 arn:aws:iam::<settings.account_map network account>:role/<tenant>-*-dns-plan-<own stage>), no
-policy_documents, and settings.account_map.full_account_map.network is one value in every stack (the
-org map's: a stack override would point that grant at another account); the Lambda package uploader's (ci-lambda-uploader,
+policy_documents, and every settings.account_map.full_account_map key is one value in every stack (the
+org map's: a stack override would point that grant, or a DNS role's trust, at another account); the Lambda package uploader's (ci-lambda-uploader,
 stacks/catalog/aws-iam-role/lambda-uploader.yaml, E6a5) are one too: no managed_policy_arns or
 policy_statements, one policy_documents entry of exactly its four statements (conditional
 PutObject, GetObject and ListBucket on one <...>-lambda-artifacts-<account id> bucket, and
@@ -256,19 +256,23 @@ def check_ci_trust(stacks: dict) -> list[str]:
 
 
 def network_account_errors(stacks: dict) -> list[str]:
-    """settings.account_map.full_account_map.network must be one value across every stack's instances."""
-    seen: dict[str, set[str]] = {}
+    """Every settings.account_map.full_account_map key must be one value across every stack's instances: ci-plan's
+    AssumeDnsPlanRole names the network account, and check-domains takes the DNS roles' trust accounts from it."""
+    seen: dict[str, dict[str, set[str]]] = {}
     for stack_name, stack in stacks.items():
         for instance in (((stack or {}).get("components") or {}).get("terraform") or {}).values():
             settings = (instance or {}).get("settings") or {}
-            network = ((settings.get("account_map") or {}).get("full_account_map") or {}).get("network")
-            if network is not None:
-                seen.setdefault(str(network), set()).add(stack_name)
-    if len(seen) <= 1:
-        return []
-    found = "; ".join(f"{value}: {', '.join(sorted(names))}" for value, names in sorted(seen.items()))
-    return [f"settings.account_map.full_account_map.network differs across stacks ({found}): it is the org "
-            "map's (stacks/orgs/fnx/_defaults.yaml), which ci-plan's AssumeDnsPlanRole names; drop the override"]
+            for key, value in (((settings.get("account_map") or {}).get("full_account_map") or {}).items()):
+                if value is not None:
+                    seen.setdefault(str(key), {}).setdefault(str(value), set()).add(stack_name)
+    errors = []
+    for key, values in sorted(seen.items()):
+        if len(values) > 1:
+            found = "; ".join(f"{value}: {', '.join(sorted(names))}" for value, names in sorted(values.items()))
+            errors.append(f"settings.account_map.full_account_map.{key} differs across stacks ({found}): it is the "
+                          "org map's (stacks/orgs/fnx/_defaults.yaml), which ci-plan's AssumeDnsPlanRole and the DNS "
+                          "roles' trust read; drop the override")
+    return errors
 
 
 def trust_text(value: Any) -> str:

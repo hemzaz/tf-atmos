@@ -290,6 +290,14 @@ class CiTrustTest(unittest.TestCase):
         other["settings"]["account_map"]["full_account_map"]["network"] = "444444444444"
         self.assert_one(check_prod_protection.check_ci_trust(described),
                         "network differs across stacks (333333333333: fnx-ue1-dev; 444444444444: fnx-ue1-network)")
+        # #573 review LOW: every key, not only network (check-domains reads the DNS roles' trust accounts there).
+        other["settings"]["account_map"]["full_account_map"]["network"] = self.NETWORK
+        other["settings"]["account_map"]["full_account_map"]["dev"] = "555555555555"
+        self.assert_one(check_prod_protection.check_ci_trust(described),
+                        "full_account_map.dev differs across stacks (222222222222: fnx-ue1-dev; 555555555555: "
+                        "fnx-ue1-network)")
+        other["settings"]["account_map"]["full_account_map"]["prod"] = "666666666666"  # a key only one stack has
+        self.assert_one(check_prod_protection.check_ci_trust(described), "full_account_map.dev differs")
 
     def test_plan_policy_documents_fail(self):
         document = '{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}]}'
