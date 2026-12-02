@@ -322,6 +322,15 @@ class CiTrustTest(unittest.TestCase):
                 self.assertEqual(self.found(self.role(kind)), [])
         self.assertEqual(self.found(self.role(instance_profile_enabled=False, permissions_boundary="")), [])
 
+    def test_policy_name_on_a_ci_role_fails(self):
+        """aws-scp protects policy/<tenant>-*-ci-{plan,apply}, the role's id: a policy_name names it outside."""
+        for kind in ("plan", "apply"):
+            with self.subTest(kind=kind):
+                self.assert_one(self.found(self.role(kind, policy_name="ci-writer")), "sets policy_name 'ci-writer'")
+                for unset in ("", None):
+                    self.assertEqual(self.found(self.role(kind, policy_name=unset)), [])
+        self.assert_one(self.found(self.uploader(policy_name="x"), stage="dev"), "sets policy_name 'x'")
+
     def test_uploader_rejects_boundary_instance_profile_and_session_duration(self):
         for bad, fragment in ((dict(permissions_boundary="arn:aws:iam::1:policy/b"), "sets permissions_boundary"),
                               (dict(instance_profile_enabled="true"), "sets instance_profile_enabled: true"),

@@ -679,6 +679,9 @@ WIDENING_INPUTS = {
     "assume_role_policy": "sets a raw assume_role_policy (it replaces principals and assume_role_conditions)",
     "github_oidc_provider_enabled": "trusts GitHub OIDC",
     "eks_oidc_provider_enabled": "trusts an EKS OIDC provider",
+    # aws-scp's DenyProtectedRoleTampering protects policy/<tenant>-*-dns-{plan,apply}-*, the role's id that
+    # cloudposse/iam-role 0.23.0 names the policy by (dns_role_arn already pins the path to /).
+    "policy_name": "sets policy_name, naming its policy outside aws-scp's protected policy/ patterns",
 }
 PRINCIPAL_ARN = "aws:principalarn"
 # The condition operators that limit aws:PrincipalArn to the listed values.

@@ -343,6 +343,9 @@ def ci_trust_errors(where: str, variables: dict, stage: Optional[str], instance:
         errors.append(f"{where} sets permissions_boundary {variables['permissions_boundary']!r}: a CI role's "
                       f"permissions are the catalog's allow-list ({catalog}), which this lint verifies; a boundary "
                       "would make the effective permissions differ from it (and can cap the apply role); remove it")
+    if variables.get("policy_name"):
+        errors.append(f"{where} sets policy_name {variables['policy_name']!r}: a CI role's policy keeps the role's "
+                      "id (cloudposse/iam-role), the name aws-scp's DenyProtectedRoleTampering protects; remove it")
     if ci_apply_role_arn.flag(variables.get("instance_profile_enabled"), "vars.instance_profile_enabled") is True:
         errors.append(f"{where} sets instance_profile_enabled: true, which makes the role attachable to an EC2 "
                       f"instance; a CI role is assumed through GitHub OIDC only ({catalog}); remove it")
