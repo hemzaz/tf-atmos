@@ -37,6 +37,8 @@ instance (disabled ones too, which E3e enables):
     resource of a Deny in that policy of SQUAT_ACTIONS (no one else can create or re-trust a
     role of that name); such a protection of role/aws-reserved/ has no principal exception (only
     Identity Center's service-linked role writes there, and service-linked roles are outside SCPs);
+  - every role a protection covers (but OrganizationAccountAccessRole and aws-reserved/) has its
+    policy/<same pattern> in that protection too (cloudposse/iam-role's customer-managed policy);
   - per protected role: whoever every protection covering a Deny's role exception exempts (and so
     may create or re-trust that role, then act as it) is exempt from that Deny too, in the account
     the role is pinned to (a principal arn:aws:iam::*:role/X acts in its own account, so only
@@ -350,6 +352,22 @@ def squat_findings(where, statements):
             for v in sorted(names) if not covering(statements, v)]
 
 
+def pairing_findings(where, statements):
+    """Protected role patterns whose policy/<pattern> the same protection leaves open: cloudposse/iam-role keeps a
+    role's permissions in the customer-managed policy/<role id>, so a new version of it re-policies the role.
+    OrganizationAccountAccessRole (an AWS managed policy) and aws-reserved/ (Identity Center's) have none."""
+    errs = []
+    for st in (s for s in statements if is_protection(s)):
+        resources = as_list(st.get("Resource"))
+        for role in resources:
+            policy = role.replace(":role/", ":policy/", 1)
+            if (":role/" in role and role != OAAR and RESERVED not in role
+                    and not any(within(policy, r) for r in resources)):
+                errs.append(f"{where} statement {st.get('Sid')}: protects {role} but not its policy {policy}, so a "
+                            "principal the Deny does not exempt may version that policy and widen the role")
+    return errs
+
+
 def acting_in(principal, account):
     """principal as it acts in account (it creates roles only in its own), else None."""
     own = account_of(principal)
@@ -515,7 +533,7 @@ def check(stacks):
             security = security_account_of(comp)
             for i, st in enumerate(doc["Statement"]):
                 errs += statement_findings(f"{where} statement {st.get('Sid', i)}", st, ous, security)
-            errs += squat_findings(where, doc["Statement"])
+            errs += squat_findings(where, doc["Statement"]) + pairing_findings(where, doc["Statement"])
             errs += escalation_findings(where, doc["Statement"])
             for t in targets:
                 per_target.setdefault((stack, str(t)), []).append(name)

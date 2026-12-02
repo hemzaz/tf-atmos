@@ -20,7 +20,7 @@ DEPLOY_ROLES = [CI_APPLY, OAAR, SSO + "TerraformApplyAccess_*", SSO + "Terraform
 ROLE_ACTIONS = ["iam:CreateRole", "iam:DeleteRole", "iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy",
                 "iam:AttachRolePolicy"]
 PROTECT = {"Sid": "DenyProtectedRoleTampering", "Effect": "Deny", "Action": ROLE_ACTIONS,
-           "Resource": [CI_APPLY, OAAR],
+           "Resource": [CI_APPLY, OAAR, CI_APPLY.replace(":role/", ":policy/")],
            "Condition": {"ArnNotLike": {"aws:PrincipalArn": DEPLOY_ROLES}}}
 # aws-reserved/: no principal exception (only Identity Center's service-linked role writes there).
 RESERVED = {"Sid": "DenyReservedRoleTampering", "Effect": "Deny", "Action": ROLE_ACTIONS,
@@ -279,6 +279,31 @@ class RoleNameSquatting(unittest.TestCase):
         partial = dict(PROTECT, Resource=[OAAR])
         errs = check.squat_findings("p", [security_deny(DEPLOY_ROLES), partial, RESERVED])
         self.assertEqual([e.split("'")[1] for e in errs], [CI_APPLY])
+
+
+class PolicyPairing(unittest.TestCase):
+    """cloudposse/iam-role keeps a role's permissions in policy/<role id>: a protected role's policy is protected."""
+
+    def test_catalog_shape_pairs_every_role(self):
+        self.assertEqual(check.pairing_findings("p", [security_deny(DEPLOY_ROLES), PROTECT, RESERVED]), [])
+
+    def test_role_without_its_policy_fails(self):
+        dns = "arn:aws:iam::*:role/fnx-*-dns-plan-*"
+        unpaired = dict(PROTECT, Resource=PROTECT["Resource"] + [dns])
+        errs = check.pairing_findings("p", [unpaired, RESERVED])
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn(f"protects {dns} but not its policy arn:aws:iam::*:policy/fnx-*-dns-plan-*", errs[0])
+        errs = check.check(CheckWiring().stacks([s if s is not PROTECT else dict(PROTECT, Resource=[CI_APPLY, OAAR])
+                                                 for s in catalog(CORE)]))
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn(f"protects {CI_APPLY} but not its policy", errs[0])
+
+    def test_broader_policy_pattern_covers_the_role(self):
+        wide = dict(PROTECT, Resource=[CI_APPLY, OAAR, "arn:aws:iam::*:policy/fnx-*"])
+        self.assertEqual(check.pairing_findings("p", [wide]), [])
+
+    def test_non_protection_statement_is_ignored(self):
+        self.assertEqual(check.pairing_findings("p", [dict(PROTECT, Action=["iam:TagRole"])]), [])
 
 
 class Escalation(unittest.TestCase):
