@@ -420,11 +420,14 @@ class DnsArnTest(unittest.TestCase):
                 self.assertEqual(self.described, ["aws-iam-role/ci-plan"])  # COMPONENT is never described
 
     def test_a_required_dns_identity_makes_a_consumer(self):
-        """E4f0 D3: auth.identities.<settings.dns.profile, else dns-primary>.required, whatever the component."""
+        """E4f0 D3: auth.identities.<settings.dns.profile or the literal dns-primary>.required, whatever the component
+        (#574 review: a dns-primary key left behind by a settings.dns.profile change still counts)."""
         role = {("aws-iam-role/dns-plan-dev", "fnx-ue1-network"): dns_role("plan", "dev")}
         for profile, identities, arn in ((None, {"dns-primary": {"required": True}}, True),
                                          ("dns-net", {"dns-net": {"required": "true"}}, True),
-                                         ("dns-net", {"dns-primary": {"required": True}}, False),
+                                         ("dns-net", {"dns-primary": {"required": True}}, True),
+                                         ("dns-net", {"dns-other": {"required": True}}, False),
+                                         (None, {"dns-net": {"required": True}}, False),
                                          (None, {"dns-primary": {"required": False}}, False)):
             with self.subTest(profile=profile, identities=identities):
                 probe = consumer("probe", "dev")
@@ -442,6 +445,21 @@ class DnsArnTest(unittest.TestCase):
         self.assertEqual(ci_apply_role_arn.flag_errors({"s": {"components": {"terraform": {"probe": bad}}}}), [
             "s: probe auth.identities.dns-primary.required is 'yes', not a boolean (true or false); "
             "Atmos/Terraform reads only true or false"])
+
+    def test_flag_errors_reports_a_bad_auth_flag_of_any_identity(self):
+        """AUTH_FLAGS are scanned on every auth.identities entry (not as vars), with a located error per instance."""
+        self.assertEqual(ci_apply_role_arn.AUTH_FLAGS, ("required",))
+        self.assertNotIn("required", ci_apply_role_arn.BOOLEAN_VARS)
+        for key, value in (("dns-primary", "True"), ("ci", 1), ("fnx-dev/AdministratorAccess", "yes")):
+            with self.subTest(key=key, value=value):
+                bad = {"vars": {}, "auth": {"identities": {"ok": {"required": "false"}, key: {"required": value}}}}
+                self.assertEqual(ci_apply_role_arn.flag_errors({"s": {"components": {"terraform": {"probe": bad}}}}), [
+                    f"s: probe auth.identities.{key}.required is {value!r}, not a boolean (true or false); "
+                    "Atmos/Terraform reads only true or false"])
+        good = {"auth": {"identities": {"dns-primary": {"required": True}, "ci": {"kind": "aws/assume-role"}, "x": None}}}
+        self.assertEqual(ci_apply_role_arn.flag_errors({"s": {"components": {"terraform": {"probe": good}}}}), [])
+        # A var named required is not a boolean the lint reads: flag_errors leaves it alone.
+        self.assertEqual(ci_apply_role_arn.flag_errors({"s": {"components": {"terraform": {"p": {"vars": {"required": "yes"}}}}}}), [])
 
 
 if __name__ == "__main__":

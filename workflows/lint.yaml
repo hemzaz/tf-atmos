@@ -61,9 +61,14 @@ workflows:
     # E4e1) is validated and described with: only an explicit ATMOS_PROFILE=github
     # reads it, so it is inert for every other step. check-auth-defaults takes it as
     # its expected value (--role-arn defaults to this env).
+    # ATMOS_CI_DNS_ROLE_ARN is the same for the CI profile's dns-primary identity
+    # (E4f, the role CI's derive step emits as dns_arn): a second, different
+    # dummy, so an identity that reads the other env var cannot pass
+    # (--dns-role-arn defaults to this env).
     env:
       ATMOS_PROFILE: ""
       ATMOS_CI_ROLE_ARN: arn:aws:iam::000000000000:role/lint
+      ATMOS_CI_DNS_ROLE_ARN: arn:aws:iam::000000000000:role/lint-dns
     steps:
       - name: validate-config
         # shell, not type: atmos: a workflow run with -s appends -s to every atmos
@@ -331,7 +336,10 @@ workflows:
       # so no profile is merged in. The CI profile (E4e1) is the exception, and
       # is checked as the third input: no default, a github/oidc provider with
       # audience sts.amazonaws.com, generic aws/assume-role identities, and the
-      # role from !env ATMOS_CI_ROLE_ARN, never a literal.
+      # role from !env ATMOS_CI_ROLE_ARN, never a literal; its dns-primary
+      # identity chains via ci with the role from !env ATMOS_CI_DNS_ROLE_ARN.
+      # The one required: true allowed is a DNS consumer's
+      # auth.identities.<settings.dns.profile> (E4f0 D4).
       # The Identity Center provider's region equals the aws-identity-center
       # instance's resolved vars.region (its stack's region mixin).
       #
@@ -352,10 +360,10 @@ workflows:
           trap 'rm -f "$stacks_json" "$config_json" "$profile_json" "$profile_unset_json"' EXIT
           atmos describe stacks --process-functions=false --format json > "$stacks_json"
           atmos describe config --format json > "$config_json"
-          # The CI profile merged in, with the workflow's dummy ATMOS_CI_ROLE_ARN and then without
-          # it: the role must follow the env, so a literal hidden as the `!env` default shows.
+          # The CI profile merged in, with the workflow's dummy ATMOS_CI_ROLE_ARN and ATMOS_CI_DNS_ROLE_ARN and
+          # then without them: each role must follow its env, so a literal hidden as the `!env` default shows.
           ATMOS_PROFILE=github atmos describe config --format json > "$profile_json"
-          env -u ATMOS_CI_ROLE_ARN ATMOS_PROFILE=github atmos describe config --format json > "$profile_unset_json"
+          env -u ATMOS_CI_ROLE_ARN -u ATMOS_CI_DNS_ROLE_ARN ATMOS_PROFILE=github atmos describe config --format json > "$profile_unset_json"
           failed=""
           # check <name> <unit test file> <check command...>: the check reads the JSON on stdin.
           check() {
