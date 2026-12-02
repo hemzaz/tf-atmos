@@ -172,17 +172,18 @@ settings:
     audit_account_account_name: '{{ .settings.context.tenant }}-{{ .settings.account_map.audit_account_account_name }}'
     # The static map's role-ARN field (Cloud Posse mixins v0.5.0
     # providers-account-map-bypass: iam_role_arn_templates). dns-delegation:
-    # this stage's DNS delegation role in the network account
-    # (aws-iam-role/dns-delegation-<stage> in fnx-ue1-network, null-label id
-    # <tenant>-ue1-network-dns-delegation-<stage>), which aws-dns-delegated's
+    # this stage's DNS write role in the network account
+    # (aws-iam-role/dns-apply-<stage> in settings.dns.stack, null-label id
+    # <tenant>-ue1-network-dns-apply-<stage>), which aws-dns-delegated's
     # aws.primary assumes to write its NS record into the apex
     # (providers-dns-primary_override.tf). One role per stage, each allowed only
     # <stage>.<apex>, so a stage never holds another's; the stage is this
     # stack's, so a full ARN, no %s (a stack with no such role, e.g. the
     # network one, never assumes it). check-domains.py fails an enabled
-    # aws-dns-delegated whose role is not that instance's.
+    # aws-dns-delegated whose role is not that instance's. Removed with the
+    # move to Atmos auth's dns-primary identity (E4f5).
     iam_role_arn_templates:
-      dns-delegation: 'arn:aws:iam::{{ .settings.account_map.full_account_map.network }}:role/{{ .settings.context.tenant }}-ue1-network-dns-delegation-{{ .settings.context.stage }}'
+      dns-delegation: 'arn:aws:iam::{{ .settings.account_map.full_account_map.network }}:role/{{ .settings.context.tenant }}-ue1-network-dns-apply-{{ .settings.context.stage }}'
   # The state backend every stack's terraform.backend reads (above): the bucket
   # backend/main creates in fnx-ue1-root, its region and the name prefix of its
   # access roles (<role_prefix>-role, -read-role, -prod-role, -prod-read-role,
@@ -205,6 +206,11 @@ settings:
     bucket: '{{ .settings.context.tenant }}-terraform-state'
     role_prefix: '{{ .settings.context.tenant }}-terraform-backend'
     stack: '{{ .settings.context.tenant }}-ue1-root'
+  # The stack holding the network account's per-stage DNS roles,
+  # aws-iam-role/dns-<plan|apply>-<stage> (catalog/aws-iam-role/dns-delegation):
+  # check-domains.py finds a DNS consumer's roles there.
+  dns:
+    stack: '{{ .settings.context.tenant }}-ue1-network'
   environment:
     management_account_id: '{{ index .settings.account_map.full_account_map .settings.account_map.root_account_account_name }}'
   context:
