@@ -21,8 +21,8 @@ changes need no edit here; account_id() is the one lookup. check-ci-state-roles.
 the backend's trusted ARNs with this module, so there is one copy of the name.
 The region is the stack's own vars.region (stack_region()), the region its resources live in: CI
 signs in through it, so an EU stack's STS AssumeRoleWithWebIdentity event stays in an EU region.
-With $COMPONENT set to a DNS consumer (is_dns_consumer(): an aws-dns-delegated, or a house dns whose
-aws.dns_account assumes a role), it also derives dns_arn, the ARN of the network account's
+With $COMPONENT set to a DNS consumer (is_dns_consumer(): an aws-dns-delegated, a house dns whose
+aws.dns_account assumes a role or uses a profile, or any component requiring the DNS identity), it also derives dns_arn, the ARN of the network account's
 aws-iam-role/dns-<kind>-<stage> in settings.dns.stack (catalog/aws-iam-role/dns-delegation), by the
 same account_id() and role_name(): the role the dns-primary identity assumes (E4f). That role missing or
 disabled fails here, with the instance to enable, not later as Terraform's "failed to get shared config
@@ -123,6 +123,8 @@ BOOLEAN_VARS = (
     "accessanalyzer_organization_unused_access_enabled", "accessanalyzer_account_enabled",
     "organizations_delegated_administrator_enabled", "organizations_resource_policy_enabled",
     "multi_account_dns_delegation", "create_root_delegation", "enable_logging", "manage_log_resource_policy",
+    # auth.identities.<identity>.required (is_dns_consumer), which flag_errors() scans too; no component has the var
+    "required",
 )
 # The maps of dns zones, and the booleans each entry sets (check-domains, check-data-residency).
 ZONE_MAPS = ("zones", "external_zones")
@@ -143,6 +145,9 @@ def flag_errors(stacks: dict) -> list[str]:
                 variables = instance.get("vars") or {}
                 for var in BOOLEAN_VARS:
                     flag(variables.get(var), f"vars.{var}")
+                identities = (instance.get("auth") or {}).get("identities")
+                for key, identity in sorted(identities.items()) if isinstance(identities, dict) else ():
+                    flag(identity.get("required") if isinstance(identity, dict) else None, f"auth.identities.{key}.required")
                 for zone_map in ZONE_MAPS:
                     zones = variables.get(zone_map)
                     for key, zone in sorted(zones.items()) if isinstance(zones, dict) else ():
@@ -225,12 +230,29 @@ def stack_region(ci: dict) -> str:
     return region
 
 
+# The Atmos auth identity a DNS consumer's second provider uses when settings.dns.profile is unset (E4f0 D5).
+DNS_PROFILE = "dns-primary"
+# A house dns reaches the network account through either input (exclusive: E4f5b moves it to the profile).
+DNS_ACCOUNT_INPUTS = ("dns_account_assume_role_arn", "dns_account_profile_name")
+COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def requires_dns_identity(instance: dict) -> bool:
+    """Whether the instance carries auth.identities.<settings.dns.profile, else dns-primary>.required (E4f0 D3/D4)."""
+    profile = ((instance.get("settings") or {}).get("dns") or {}).get("profile") or DNS_PROFILE
+    identity = ((instance.get("auth") or {}).get("identities") or {}).get(profile)
+    return isinstance(identity, dict) and flag(identity.get("required"), f"auth.identities.{profile}.required") is True
+
+
 def is_dns_consumer(module: str, instance: dict) -> bool:
-    """Whether a deployable instance signs in to the network account's DNS roles: an aws-dns-delegated (aws.primary)
-    or a house dns whose aws.dns_account assumes a role (dns_account_assume_role_arn, provider.tf)."""
+    """Whether a deployable instance signs in to the network account's DNS roles: an aws-dns-delegated (aws.primary),
+    a house dns whose aws.dns_account assumes a role or uses a profile (DNS_ACCOUNT_INPUTS, provider.tf), or any
+    component that requires the DNS identity. That required and consumer status agree is check-auth-defaults' (E4f4)."""
     if not is_deployable(instance):
         return False
-    return module == "aws-dns-delegated" or (module == "dns" and bool((instance.get("vars") or {}).get("dns_account_assume_role_arn")))
+    variables = instance.get("vars") or {}
+    return (module == "aws-dns-delegated" or (module == "dns" and any(variables.get(k) for k in DNS_ACCOUNT_INPUTS))
+            or requires_dns_identity(instance))
 
 
 def dns_role_ref(consumer: dict, kind: str) -> tuple:
@@ -243,12 +265,15 @@ def dns_role_ref(consumer: dict, kind: str) -> tuple:
 
 def dns_role_arn(role) -> str:
     """The ARN of a deployable aws-iam-role/dns-<kind>-<stage> instance, named as role_arn() names the CI roles
-    (account_id() and role_name()); ValueError when it is missing, disabled or not nameable."""
+    (settings.environment.account_id and role_name()); ValueError, why not, when it is missing, disabled or not nameable."""
     if not role or not is_deployable(role):
-        raise ValueError("missing or disabled")
+        raise ValueError("is missing or disabled")
     if not uses_fullname(role) or (role.get("vars") or {}).get("path", "/") not in (None, "/"):
-        raise ValueError("not named by its null-label id at path /")
-    arn = f"arn:aws:iam::{account_id(role)}:role/{role_name(role)}"
+        raise ValueError("is not named by its null-label id at path / (use_fullname, path)")
+    account = ((role.get("settings") or {}).get("environment") or {}).get("account_id")
+    if not account:
+        raise ValueError("has no settings.environment.account_id")
+    arn = f"arn:aws:iam::{account}:role/{role_name(role)}"
     if not ARN.fullmatch(arn):
         raise ValueError(f"resolved an invalid role ARN {arn!r}")
     return arn
@@ -269,6 +294,8 @@ def dns_arn_of(stack: str, component: str, kind: str) -> str:
     and so every EU stack and lane, which hold none); ValueError, an actionable message, when its role is unusable."""
     if not component:
         return ""
+    if not COMPONENT.fullmatch(component):
+        raise ValueError(f"COMPONENT {component!r} is not a component name ({COMPONENT.pattern})")
     consumer = describe(component, stack)
     if consumer is None:
         raise ValueError(f"no {component} instance (atmos describe failed)")
@@ -278,8 +305,8 @@ def dns_arn_of(stack: str, component: str, kind: str) -> str:
     role = describe(name, dns_stack) if isinstance(dns_stack, str) and dns_stack else None
     try:
         return dns_role_arn(role)
-    except (KeyError, ValueError) as error:
-        raise ValueError(f"{component} needs {name} in {dns_stack} (enabled; settings.dns.stack): {error}. "
+    except ValueError as error:
+        raise ValueError(f"{component} needs {name} in {dns_stack} (enabled; settings.dns.stack), which {error}. "
                          "Enable that instance (catalog/aws-iam-role/dns-delegation) before the consumer") from None
 
 
