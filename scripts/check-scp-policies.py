@@ -38,7 +38,8 @@ instance (disabled ones too, which E3e enables):
     role of that name); such a protection of role/aws-reserved/ has no principal exception (only
     Identity Center's service-linked role writes there, and service-linked roles are outside SCPs);
   - every role a protection covers (but OrganizationAccountAccessRole and aws-reserved/) has its
-    policy/<same pattern> in that protection too (cloudposse/iam-role's customer-managed policy);
+    policy/<same pattern> in that protection too (cloudposse/iam-role's customer-managed policy), and a
+    protection of policies denies every POLICY_ACTIONS action;
   - per protected role: whoever every protection covering a Deny's role exception exempts (and so
     may create or re-trust that role, then act as it) is exempt from that Deny too, in the account
     the role is pinned to (a principal arn:aws:iam::*:role/X acts in its own account, so only
@@ -110,6 +111,9 @@ SSO_REQUIRED = ("AdministratorAccess", "TerraformApplyAccess")
 # What a principal needs to squat on, or take over, a role an exception names.
 SQUAT_ACTIONS = ("iam:CreateRole", "iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy",
                  "iam:AttachRolePolicy", "iam:DeleteRole")
+# What a role-protection Deny must deny on the protected roles' customer-managed policies (create, re-version, delete).
+POLICY_ACTIONS = ("iam:CreatePolicy", "iam:CreatePolicyVersion", "iam:SetDefaultPolicyVersion",
+                  "iam:DeletePolicyVersion", "iam:DeletePolicy")
 # tags.Account values with no aws-account instance, and why no SCP reaches them.
 UNMATCHED_ACCOUNTS = {
     "root": "the management account, which SCPs never apply to",
@@ -365,6 +369,11 @@ def pairing_findings(where, statements):
                     and not any(within(policy, r) for r in resources)):
                 errs.append(f"{where} statement {st.get('Sid')}: protects {role} but not its policy {policy}, so a "
                             "principal the Deny does not exempt may version that policy and widen the role")
+        actions = {a.lower() for a in as_list(st.get("Action"))}
+        missing = [a for a in POLICY_ACTIONS if a.lower() not in actions]
+        if missing and any(":policy/" in r for r in resources):
+            errs.append(f"{where} statement {st.get('Sid')}: protects policies but does not deny {', '.join(missing)}, "
+                        "so a principal the Deny does not exempt may still re-version or replace them")
     return errs
 
 

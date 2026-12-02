@@ -19,7 +19,7 @@ BREAK_GLASS = SSO + "AdministratorAccess_*"
 DEPLOY_ROLES = [CI_APPLY, OAAR, SSO + "TerraformApplyAccess_*", SSO + "TerraformApplyAccess-*", BREAK_GLASS]
 ROLE_ACTIONS = ["iam:CreateRole", "iam:DeleteRole", "iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy",
                 "iam:AttachRolePolicy"]
-PROTECT = {"Sid": "DenyProtectedRoleTampering", "Effect": "Deny", "Action": ROLE_ACTIONS,
+PROTECT = {"Sid": "DenyProtectedRoleTampering", "Effect": "Deny", "Action": ROLE_ACTIONS + list(check.POLICY_ACTIONS),
            "Resource": [CI_APPLY, OAAR, CI_APPLY.replace(":role/", ":policy/")],
            "Condition": {"ArnNotLike": {"aws:PrincipalArn": DEPLOY_ROLES}}}
 # aws-reserved/: no principal exception (only Identity Center's service-linked role writes there).
@@ -301,6 +301,21 @@ class PolicyPairing(unittest.TestCase):
     def test_broader_policy_pattern_covers_the_role(self):
         wide = dict(PROTECT, Resource=[CI_APPLY, OAAR, "arn:aws:iam::*:policy/fnx-*"])
         self.assertEqual(check.pairing_findings("p", [wide]), [])
+
+    def test_protection_missing_a_policy_action_fails(self):
+        """#577 review: the policy/ resources alone protect nothing without the policy actions."""
+        for dropped in check.POLICY_ACTIONS:
+            with self.subTest(dropped=dropped):
+                weak = dict(PROTECT, Action=[a for a in PROTECT["Action"] if a != dropped])
+                errs = check.pairing_findings("p", [weak, RESERVED])
+                self.assertEqual(len(errs), 1, errs)
+                self.assertIn(f"protects policies but does not deny {dropped},", errs[0])
+        lower = dict(PROTECT, Action=[a.lower() for a in PROTECT["Action"]])
+        self.assertEqual(check.pairing_findings("p", [lower]), [])
+        no_policy_actions = dict(PROTECT, Action=ROLE_ACTIONS)
+        errs = check.check(CheckWiring().stacks([s if s is not PROTECT else no_policy_actions for s in catalog(CORE)]))
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("does not deny " + ", ".join(check.POLICY_ACTIONS), errs[0])
 
     def test_non_protection_statement_is_ignored(self):
         self.assertEqual(check.pairing_findings("p", [dict(PROTECT, Action=["iam:TagRole"])]), [])
