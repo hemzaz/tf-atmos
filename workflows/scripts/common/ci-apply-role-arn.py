@@ -123,9 +123,10 @@ BOOLEAN_VARS = (
     "accessanalyzer_organization_unused_access_enabled", "accessanalyzer_account_enabled",
     "organizations_delegated_administrator_enabled", "organizations_resource_policy_enabled",
     "multi_account_dns_delegation", "create_root_delegation", "enable_logging", "manage_log_resource_policy",
-    # auth.identities.<identity>.required (is_dns_consumer), which flag_errors() scans too; no component has the var
-    "required",
 )
+# The booleans of each auth.identities.<identity> entry (is_dns_consumer reads required): flag_errors() scans them
+# there, not among the vars, since no component has a var of that name.
+AUTH_FLAGS = ("required",)
 # The maps of dns zones, and the booleans each entry sets (check-domains, check-data-residency).
 ZONE_MAPS = ("zones", "external_zones")
 ZONE_FLAGS = ("enable_query_logging", "dnssec_enabled")
@@ -147,7 +148,8 @@ def flag_errors(stacks: dict) -> list[str]:
                     flag(variables.get(var), f"vars.{var}")
                 identities = (instance.get("auth") or {}).get("identities")
                 for key, identity in sorted(identities.items()) if isinstance(identities, dict) else ():
-                    flag(identity.get("required") if isinstance(identity, dict) else None, f"auth.identities.{key}.required")
+                    for auth_flag in AUTH_FLAGS:
+                        flag(identity.get(auth_flag) if isinstance(identity, dict) else None, f"auth.identities.{key}.{auth_flag}")
                 for zone_map in ZONE_MAPS:
                     zones = variables.get(zone_map)
                     for key, zone in sorted(zones.items()) if isinstance(zones, dict) else ():
@@ -230,7 +232,8 @@ def stack_region(ci: dict) -> str:
     return region
 
 
-# The Atmos auth identity a DNS consumer's second provider uses when settings.dns.profile is unset (E4f0 D5).
+# The literal DNS identity key (E4f0 D5): what a DNS consumer's second provider uses when settings.dns.profile is unset,
+# and a DNS identity key for requires_dns_identity() whatever settings.dns.profile says.
 DNS_PROFILE = "dns-primary"
 # A house dns reaches the network account through either input (exclusive: E4f5b moves it to the profile).
 DNS_ACCOUNT_INPUTS = ("dns_account_assume_role_arn", "dns_account_profile_name")
@@ -238,10 +241,13 @@ COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 
 
 def requires_dns_identity(instance: dict) -> bool:
-    """Whether the instance carries auth.identities.<settings.dns.profile, else dns-primary>.required (E4f0 D3/D4)."""
-    profile = ((instance.get("settings") or {}).get("dns") or {}).get("profile") or DNS_PROFILE
-    identity = ((instance.get("auth") or {}).get("identities") or {}).get(profile)
-    return isinstance(identity, dict) and flag(identity.get("required"), f"auth.identities.{profile}.required") is True
+    """Whether the instance carries auth.identities.<key>.required for a DNS identity key: settings.dns.profile or the
+    literal dns-primary (E4f0 D3/D4). Both count, so a key left behind by a settings.dns.profile change still makes a
+    consumer, and check-auth-defaults reports the mismatch instead of the consumer silently losing its DNS role."""
+    profile = ((instance.get("settings") or {}).get("dns") or {}).get("profile")
+    identities = (instance.get("auth") or {}).get("identities") or {}
+    return any(isinstance(identities.get(key), dict) and flag(identities[key].get("required"), f"auth.identities.{key}.required")
+               for key in dict.fromkeys(k for k in (profile, DNS_PROFILE) if k))
 
 
 def is_dns_consumer(module: str, instance: dict) -> bool:

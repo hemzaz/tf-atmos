@@ -100,7 +100,7 @@ class OtherScriptsAreClean(unittest.TestCase):
 
 
 class EveryReadFlagIsPrescanned(unittest.TestCase):
-    """Every field name passed to flag(), flag_on, is_on or is_public is in BOOLEAN_VARS or ZONE_FLAGS.
+    """Every field name passed to flag(), flag_on, is_on or is_public is in BOOLEAN_VARS, ZONE_FLAGS or AUTH_FLAGS.
 
     Found by AST over the checkers; a dynamic key (flag_on(variables.get(flag))) is resolved from the loop or
     table that feeds it, and an unresolvable one fails the test, so a new flag cannot miss flag_errors().
@@ -115,6 +115,7 @@ class EveryReadFlagIsPrescanned(unittest.TestCase):
         ("check-domains.py", "key"): lambda: {k for k in check_domains.WIDENING_INPUTS if k.endswith("_enabled")},
         # flag_errors() itself walks the tables it is checked against
         ("ci-apply-role-arn.py", "var"): lambda: {*backends.ci_apply_role_arn.BOOLEAN_VARS, *backends.ci_apply_role_arn.ZONE_FLAGS},
+        ("ci-apply-role-arn.py", "auth_flag"): lambda: backends.ci_apply_role_arn.AUTH_FLAGS,
     }
     SCRIPTS = ("check-ci-state-roles.py", "check-cluster-api-ci.py", "check-data-residency.py", "check-dependencies.py",
                "check-domains.py", "check-lambda-packages.py", "check-lane-names.py", "check-prod-protection.py",
@@ -182,9 +183,9 @@ class EveryReadFlagIsPrescanned(unittest.TestCase):
             return self.key_names(script, tree, node.slice, node.lineno)
         return set(), [f"{script}:{node.lineno} expression {ast.unparse(node)}"]
 
-    def test_every_field_is_in_boolean_vars_or_zone_flags(self):
+    def test_every_field_is_in_boolean_vars_zone_flags_or_auth_flags(self):
         ci = backends.ci_apply_role_arn
-        allowed = set(ci.BOOLEAN_VARS) | set(ci.ZONE_FLAGS)
+        allowed = set(ci.BOOLEAN_VARS) | set(ci.ZONE_FLAGS) | set(ci.AUTH_FLAGS)
         seen, unresolved = set(), []
         for script in self.SCRIPTS:
             tree = ast.parse((HERE / script).read_text())
