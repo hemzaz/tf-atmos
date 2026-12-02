@@ -255,6 +255,8 @@ components:
             resources: &protected_roles
               - "arn:aws:iam::*:role/{{ .settings.context.tenant }}-*-ci-apply"
               - "arn:aws:iam::*:role/{{ .settings.context.tenant }}-*-ci-plan"
+              - "arn:aws:iam::*:role/{{ .settings.context.tenant }}-*-dns-plan-*"
+              - "arn:aws:iam::*:role/{{ .settings.context.tenant }}-*-dns-apply-*"
               - "arn:aws:iam::*:role/OrganizationAccountAccessRole"
             conditions:
               - test: "ArnNotLike"

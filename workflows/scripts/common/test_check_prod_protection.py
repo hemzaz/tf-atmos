@@ -232,9 +232,10 @@ class CiTrustTest(unittest.TestCase):
     def dns_plan(self, stage="dev", **change):
         """A plan role with the catalog's AssumeDnsPlanRole, its settings carrying the network account."""
         statement = {"effect": "Allow", "actions": ["sts:AssumeRole"],
-                     "resources": [f"arn:aws:iam::{self.NETWORK}:role/*-dns-plan-{stage}"]}
+                     "resources": [f"arn:aws:iam::{self.NETWORK}:role/fnx-*-dns-plan-{stage}"]}
         statement.update(change)
         role = self.plan(stage, policy_statements=dict(copy.deepcopy(self.STATE_READ), AssumeDnsPlanRole=statement))
+        role["settings"]["context"]["tenant"] = "fnx"
         role["settings"]["account_map"] = {"full_account_map": {"network": self.NETWORK, stage: "222222222222"}}
         return role
 
@@ -245,13 +246,16 @@ class CiTrustTest(unittest.TestCase):
 
     def test_dns_plan_statement_is_exactly_the_own_stage_plan_role(self):
         # The deliberately bad cases: another stage's role, a wildcard, the write role, another account.
-        bad = [f"arn:aws:iam::{self.NETWORK}:role/*-dns-plan-prod", "*", f"arn:aws:iam::{self.NETWORK}:role/*",
-               f"arn:aws:iam::{self.NETWORK}:role/*-dns-plan-*",
+        # E4f2b: the un-prefixed and another tenant's pattern too (the SCP protects only <tenant>-*-dns-plan-*).
+        bad = [f"arn:aws:iam::{self.NETWORK}:role/fnx-*-dns-plan-prod", "*", f"arn:aws:iam::{self.NETWORK}:role/*",
+               f"arn:aws:iam::{self.NETWORK}:role/fnx-*-dns-plan-*",
+               f"arn:aws:iam::{self.NETWORK}:role/*-dns-plan-dev",
+               f"arn:aws:iam::{self.NETWORK}:role/acme-*-dns-plan-dev",
                f"arn:aws:iam::{self.NETWORK}:role/fnx-ue1-network-dns-apply-dev",
-               f"arn:aws:iam::{self.NETWORK}:role/*-dns-delegation-dev",
-               "arn:aws:iam::222222222222:role/*-dns-plan-dev", "arn:aws:iam::111111111111:role/*-dns-plan-dev"]
+               f"arn:aws:iam::{self.NETWORK}:role/fnx-*-dns-delegation-dev",
+               "arn:aws:iam::222222222222:role/fnx-*-dns-plan-dev", "arn:aws:iam::111111111111:role/fnx-*-dns-plan-dev"]
         changes = [{"resources": [arn]} for arn in bad] + [
-            {"resources": [f"arn:aws:iam::{self.NETWORK}:role/*-dns-plan-dev", "*"]},
+            {"resources": [f"arn:aws:iam::{self.NETWORK}:role/fnx-*-dns-plan-dev", "*"]},
             {"actions": ["sts:AssumeRole", "route53:ChangeResourceRecordSets"]}, {"actions": ["sts:*"]},
             {"effect": "Deny"}, {"condition": {"Bool": {"aws:SecureTransport": "true"}}},
             {"not_resources": ["*"]}]
@@ -266,9 +270,26 @@ class CiTrustTest(unittest.TestCase):
                 role = self.dns_plan()
                 role["settings"]["account_map"] = settings
                 self.assert_one(self.found(role, stage="dev"), "policy_statements.AssumeDnsPlanRole is")
-        role = self.dns_plan(resources=[f"arn:aws:iam::{self.NETWORK}:role/*-dns-plan-*"])
+        role = self.dns_plan(resources=[f"arn:aws:iam::{self.NETWORK}:role/fnx-*-dns-plan-*"])
         role["settings"]["context"]["stage"] = "*"
         self.assert_one(self.found(role, stage="dev"), "policy_statements.AssumeDnsPlanRole is")
+        for tenant in (None, "*"):
+            with self.subTest(tenant=tenant):
+                role = self.dns_plan(resources=[f"arn:aws:iam::{self.NETWORK}:role/{tenant}-*-dns-plan-dev"])
+                role["settings"]["context"]["tenant"] = tenant
+                self.assert_one(self.found(role, stage="dev"), "policy_statements.AssumeDnsPlanRole is")
+
+    def test_network_account_is_the_org_maps_in_every_stack(self):
+        # E4f2b: a stack (or instance) overriding the network account points the DNS grant elsewhere.
+        role = self.dns_plan()
+        other = instance("vpc", stage="network")
+        other["settings"]["account_map"] = copy.deepcopy(role["settings"]["account_map"])
+        described = {"fnx-ue1-dev": {"components": {"terraform": {"aws-iam-role/ci-plan": role}}},
+                     "fnx-ue1-network": {"components": {"terraform": {"vpc": other}}}}
+        self.assertEqual(check_prod_protection.check_ci_trust(described), [])
+        other["settings"]["account_map"]["full_account_map"]["network"] = "444444444444"
+        self.assert_one(check_prod_protection.check_ci_trust(described),
+                        "network differs across stacks (333333333333: fnx-ue1-dev; 444444444444: fnx-ue1-network)")
 
     def test_plan_policy_documents_fail(self):
         document = '{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}]}'

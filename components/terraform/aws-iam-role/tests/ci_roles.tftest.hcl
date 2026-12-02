@@ -80,7 +80,7 @@ variables {
     AssumeDnsPlanRole = {
       effect    = "Allow"
       actions   = ["sts:AssumeRole"]
-      resources = ["arn:aws:iam::333333333333:role/*-dns-plan-dev"]
+      resources = ["arn:aws:iam::333333333333:role/fnx-*-dns-plan-dev"]
     }
   }
 }
@@ -119,7 +119,7 @@ run "nonprod_plan_role_trusts_master_and_pull_request_exactly" {
   assert {
     condition = toset([for s in jsondecode(output.role.policy).Statement : jsonencode([s.Sid, s.Effect, flatten([s.Action]), flatten([s.Resource])])]) == toset([
       jsonencode(["AssumeStateReadRoles", "Allow", ["sts:AssumeRole"], ["arn:aws:iam::111111111111:role/fnx-terraform-backend-read-role"]]),
-      jsonencode(["AssumeDnsPlanRole", "Allow", ["sts:AssumeRole"], ["arn:aws:iam::333333333333:role/*-dns-plan-dev"]]),
+      jsonencode(["AssumeDnsPlanRole", "Allow", ["sts:AssumeRole"], ["arn:aws:iam::333333333333:role/fnx-*-dns-plan-dev"]]),
     ])
     error_message = "The plan role's own policy may only assume its stage's read-only state role and its stage's DNS plan role in the network account."
   }
