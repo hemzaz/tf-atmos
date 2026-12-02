@@ -1063,13 +1063,79 @@ class VendoredSigningTest(unittest.TestCase):
                 else:
                     del delegated["settings"]["dns"]
                 errors = self.errors(stacks)
-                self.assertIn("is not deployable: this stage's CI plans could not read the apex zone", errors[0])
+                # The derive's own reason (ci-apply-role-arn.py dns_role_arn), then what it costs.
+                self.assertIn("is missing or disabled: this stage's CI plans could not read the apex zone", errors[0])
                 if case in ("missing", "disabled"):
                     self.assertEqual(len(errors), 1, errors)
                     continue
                 # Another stage or no settings.dns.stack also loses the apply role behind the template.
                 self.assertEqual(len(errors), 2, errors)
                 self.assertIn(f"is not the ARN of aws-iam-role/dns-apply-{'staging' if case == 'other stage' else 'dev'}", errors[1])
+
+    def test_template_is_the_derived_apply_arn(self):
+        """E4f3: aws.primary's role is the derive's apply dns_arn (ci-apply-role-arn.py), one name rule."""
+        stacks = signed_stacks()
+        delegated = stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]
+        for kind in check_domains.ci_apply_role_arn.KINDS:
+            _, role, derived, problem = check_domains.stage_role(stacks, delegated, kind)
+            self.assertEqual((derived, problem), (ROLE.replace("apply", kind), None))
+            self.assertEqual(derived, check_domains.ci_apply_role_arn.dns_role_arn(role))
+
+    def test_enabled_consumer_with_a_disabled_apply_role_fails(self):
+        stacks = signed_stacks()
+        stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["metadata"]["enabled"] = "false"
+        self.assertEqual(self.errors(stacks), [
+            f"dev: aws-dns-delegated: account_map.iam_role_arn_templates.dns-delegation '{ROLE}' is not the ARN of "
+            "aws-iam-role/dns-apply-dev in settings.dns.stack 'net', deployable (which is missing or disabled): aws.primary "
+            "must assume this stage's apply role"])
+
+    def house_consumer(self, **variables):
+        """signed_stacks with dev's network/main a DNS consumer through variables (its aws.dns_account input)."""
+        stacks = signed_stacks()
+        main = stacks["dev"]["components"]["terraform"]["network/main"]
+        main["settings"] = copy.deepcopy(stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["settings"])
+        main["vars"].update(variables)
+        return stacks, main
+
+    def test_house_dns_consumer_needs_both_roles(self):
+        """A house dns whose aws.dns_account assumes a role or uses a profile (E4f5b) is a consumer: both kinds derive."""
+        for case, variables in (("role", {"dns_account_assume_role_arn": ROLE}), ("profile", {"dns_account_profile_name": "dns-primary"})):
+            with self.subTest(case):
+                stacks, main = self.house_consumer(**variables)
+                self.assertEqual(self.errors(stacks), [])
+                stacks["net"]["components"]["terraform"]["aws-iam-role/dns-plan-dev"]["metadata"]["enabled"] = False
+                errors = [e for e in self.errors(stacks) if "network/main" in e]
+                self.assertEqual(errors, ["dev: network/main: aws-iam-role/dns-plan-dev in settings.dns.stack 'net' is missing "
+                                          "or disabled: the CI derive has no plan dns_arn for it"])
+                main["metadata"]["enabled"] = False
+                self.assertEqual([e for e in self.errors(stacks) if "network/main" in e], [])
+
+    def test_house_dns_role_must_be_the_derived_apply_arn(self):
+        for wrong in (ROLE.replace("apply", "plan"), ROLE.replace("dev", "prod")):
+            with self.subTest(wrong):
+                stacks, _ = self.house_consumer(dns_account_assume_role_arn=wrong)
+                self.assertEqual(self.errors(stacks), [
+                    f"dev: network/main: dns_account_assume_role_arn '{wrong}' is not the derived apply dns_arn '{ROLE}' of "
+                    "aws-iam-role/dns-apply-dev in settings.dns.stack 'net': aws.dns_account must assume this stage's apply role"])
+
+    def test_a_required_dns_identity_makes_a_consumer(self):
+        """D3: any component carrying auth.identities.<settings.dns.profile, else dns-primary>.required."""
+        stacks, main = self.house_consumer()
+        net = stacks["net"]["components"]["terraform"]
+        for profile in (None, "dns-net"):
+            with self.subTest(profile=profile):
+                main["settings"]["dns"]["profile"] = profile
+                main["auth"] = {"identities": {profile or "dns-primary": {"required": True}}}
+                self.assertEqual(self.errors(stacks), [])
+                net["aws-iam-role/dns-apply-dev"]["metadata"]["enabled"] = False
+                self.assertIn("dev: network/main: aws-iam-role/dns-apply-dev in settings.dns.stack 'net' is missing or "
+                              "disabled: the CI derive has no apply dns_arn for it", self.errors(stacks))
+                net["aws-iam-role/dns-apply-dev"]["metadata"]["enabled"] = True
+        # Another identity, or required false, is no DNS consumer.
+        main["auth"] = {"identities": {"dns-primary": {"required": False}, "dns-net": {"required": True}}}
+        main["settings"]["dns"]["profile"] = None
+        net["aws-iam-role/dns-plan-dev"]["metadata"]["enabled"] = False
+        self.assertEqual([e for e in self.errors(stacks) if "network/main" in e], [])
 
     def test_zone_ids_readers_follow_an_external_zone(self):
         # dns zone_ids maps external_zones keys too: acm keeps reading network/main .zone_ids.main.

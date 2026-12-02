@@ -249,8 +249,9 @@ class MainTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"STACK": "fnx-ue1-root"}, clear=False), \
                 mock.patch.object(sys, "argv", ["ci-apply-role-arn.py", *argv]), \
                 mock.patch.object(ci_apply_role_arn.subprocess, "check_output", check_output), \
-                contextlib.redirect_stdout(out):
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             os.environ.pop("GITHUB_OUTPUT", None)
+            os.environ.pop("COMPONENT", None)
             return ci_apply_role_arn.main(), out.getvalue()
 
     def test_stack_without_the_ci_role_fails_with_an_annotation(self):
@@ -282,9 +283,11 @@ class MainTest(unittest.TestCase):
                     mock.patch.object(sys, "argv", ["ci-apply-role-arn.py", "--kind", "plan"]), \
                     mock.patch.object(ci_apply_role_arn.subprocess, "check_output",
                                       lambda cmd: json.dumps(ci(kind="plan", environment="ew1"))), \
-                    contextlib.redirect_stdout(io.StringIO()):
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                os.environ.pop("COMPONENT", None)
                 self.assertEqual(ci_apply_role_arn.main(), 0)
-            self.assertEqual(path.read_text(), "arn=arn:aws:iam::123456789012:role/fnx-ew1-prod-ci-plan\nregion=eu-west-1\n")
+            self.assertEqual(path.read_text(),
+                             "arn=arn:aws:iam::123456789012:role/fnx-ew1-prod-ci-plan\nregion=eu-west-1\ndns_arn=\n")
 
     def test_an_unresolvable_region_fails_loudly(self):
         for region in (None, "", "us_east_1", "Europe", 5):
@@ -298,6 +301,147 @@ class MainTest(unittest.TestCase):
         rc, out = self.run_main(lambda cmd: json.dumps(gone), "--kind", "plan")
         self.assertEqual(rc, 1)
         self.assertIn("cannot resolve the stack's region", out)
+
+
+NET_ID = "111111111111"
+STAGE_IDS = {"dev": "222222222222", "staging": "333333333333", "prod": "444444444444"}
+
+
+def dns_role(kind, stage, enabled=True, **variables):
+    """`atmos describe component aws-iam-role/dns-<kind>-<stage> -s fnx-ue1-network` (catalog/aws-iam-role/dns-delegation)."""
+    return {"component": "aws-iam-role", "metadata": {"enabled": enabled},
+            "settings": {"environment": {"account_id": NET_ID}, "dns": {"delegated_stage": stage}},
+            "vars": {"enabled": True, "name": f"dns-{kind}-{stage}", **variables, "context": {
+                "tenant": "fnx", "environment": "ue1", "stage": "network", "label_order": LABEL_ORDER}}}
+
+
+def consumer(module, stage, metadata=None, **variables):
+    """A component of a stage stack, as describe renders settings.dns.stack (stacks/orgs/fnx/_defaults.yaml)."""
+    return {"component": module, "metadata": metadata or {}, "vars": variables,
+            "settings": {"context": {"stage": stage}, "dns": {"stack": "fnx-ue1-network"}}}
+
+
+class DnsArnTest(unittest.TestCase):
+    """E4f3: the derive's dns_arn, the role the dns-primary identity assumes, and E4f0 D3's early error."""
+
+    def run_main(self, stack, component, instances, kind):
+        """main() against a fake describe of {(component, stack): instance}: (rc, stdout, stderr, $GITHUB_OUTPUT)."""
+        stage = stack.split("-")[2]
+        instances = {(f"aws-iam-role/ci-{kind}", stack): ci(kind=kind, stage=stage, environment=stack.split("-")[1],
+                                                             account=STAGE_IDS.get(stage, "555555555555")), **instances}
+
+        self.described = []
+
+        def describe(cmd):
+            self.described.append(cmd[3])
+            if (cmd[3], cmd[5]) not in instances:
+                raise subprocess.CalledProcessError(1, cmd)
+            return json.dumps(instances[(cmd[3], cmd[5])])
+
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "out")
+            with mock.patch.dict(os.environ, {"STACK": stack, "GITHUB_OUTPUT": str(path), "COMPONENT": component or ""}), \
+                    mock.patch.object(sys, "argv", ["ci-apply-role-arn.py", "--kind", kind]), \
+                    mock.patch.object(ci_apply_role_arn.subprocess, "check_output", describe), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = ci_apply_role_arn.main()
+            return rc, out.getvalue(), err.getvalue(), path.read_text() if path.exists() else ""
+
+    def test_each_stage_and_kind_gets_its_network_role(self):
+        for stage in STAGE_IDS:
+            for kind in ci_apply_role_arn.KINDS:
+                with self.subTest(stage=stage, kind=kind):
+                    stack, other = f"fnx-ue1-{stage}", "apply" if kind == "plan" else "plan"
+                    rc, out, err, output = self.run_main(stack, "aws-dns-delegated", {
+                        ("aws-dns-delegated", stack): consumer("aws-dns-delegated", stage),
+                        (f"aws-iam-role/dns-{kind}-{stage}", "fnx-ue1-network"): dns_role(kind, stage),
+                        # The other kind's role is broken: a job of one kind never reads it.
+                        (f"aws-iam-role/dns-{other}-{stage}", "fnx-ue1-network"): dns_role(other, stage, enabled=False),
+                    }, kind)
+                    arn = f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-{kind}-{stage}"
+                    self.assertEqual(rc, 0, out)
+                    # stdout is the one CI ARN line, as before (scripts/check-stack-samples.sh reads it).
+                    self.assertEqual(out, f"{stack}: arn:aws:iam::{STAGE_IDS[stage]}:role/{stack}-ci-{kind}\n")
+                    self.assertEqual(err, f"{stack}: dns_arn={arn}\n")
+                    self.assertTrue(output.endswith(f"\ndns_arn={arn}\n"), output)
+
+    def test_a_house_dns_with_a_dns_account_role_or_profile_is_a_consumer(self):
+        """E4f5b moves network/main from dns_account_assume_role_arn to dns_account_profile_name (exclusive)."""
+        role = {("aws-iam-role/dns-plan-dev", "fnx-ue1-network"): dns_role("plan", "dev")}
+        for variables in ({"dns_account_assume_role_arn": f"arn:aws:iam::{NET_ID}:role/x"}, {"dns_account_profile_name": "dns-primary"}):
+            with self.subTest(variables):
+                main = consumer("dns", "dev", **variables)
+                rc, _, err, _ = self.run_main("fnx-ue1-dev", "network/main", {("network/main", "fnx-ue1-dev"): main, **role}, "plan")
+                self.assertEqual((rc, err), (0, f"fnx-ue1-dev: dns_arn=arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-plan-dev\n"))
+
+    def test_other_components_eu_stacks_and_lanes_get_none(self):
+        for stack, component, instance in (
+                ("fnx-ue1-dev", None, None),
+                ("fnx-ue1-dev", "eks/main", consumer("eks", "dev")),
+                ("fnx-ue1-dev", "network/main", consumer("dns", "dev")),  # aws.dns_account assumes no role
+                ("fnx-ue1-dev", "aws-dns-delegated", consumer("aws-dns-delegated", "dev", metadata={"enabled": False})),
+                ("fnx-ue1-dev-alice", "network/main", consumer("dns", "dev")),  # a lane
+                ("fnx-ew1-prod", "network/main", consumer("dns", "prod")),  # EU: its own apex (B5), no consumer
+        ):
+            for kind in ci_apply_role_arn.KINDS:
+                with self.subTest(stack=stack, component=component, kind=kind):
+                    rc, out, err, output = self.run_main(stack, component, {(component, stack): instance} if component else {}, kind)
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(err, f"{stack}: dns_arn=\n")
+                    self.assertTrue(output.endswith("\ndns_arn=\n"), output)
+
+    def test_a_missing_or_disabled_role_fails_early_and_actionably(self):
+        for case, role in (("disabled", dns_role("apply", "prod", enabled="false")), ("missing", None),
+                           ("no fullname", dns_role("apply", "prod", use_fullname=False)),
+                           ("a path", dns_role("apply", "prod", path="/dns/"))):
+            with self.subTest(case):
+                instances = {("aws-dns-delegated", "fnx-ue1-prod"): consumer("aws-dns-delegated", "prod")}
+                if role is not None:
+                    instances[("aws-iam-role/dns-apply-prod", "fnx-ue1-network")] = role
+                rc, out, err, output = self.run_main("fnx-ue1-prod", "aws-dns-delegated", instances, "apply")
+                self.assertEqual((rc, err, output), (1, "", ""))
+                why = "is missing or disabled" if case in ("disabled", "missing") else \
+                    "is not named by its null-label id at path / (use_fullname, path)"
+                self.assertEqual(out, "::error::fnx-ue1-prod: aws-dns-delegated needs aws-iam-role/dns-apply-prod in "
+                                      f"fnx-ue1-network (enabled; settings.dns.stack), which {why}. Enable that instance "
+                                      "(catalog/aws-iam-role/dns-delegation) before the consumer\n")
+
+    def test_a_component_not_in_the_stack_fails(self):
+        rc, out, _, _ = self.run_main("fnx-ue1-dev", "aws-dns-delegated", {}, "plan")
+        self.assertEqual((rc, out), (1, "::error::fnx-ue1-dev: no aws-dns-delegated instance (atmos describe failed)\n"))
+
+    def test_a_bad_component_name_is_refused_before_describe(self):
+        for bad in ("-s", "../x", "a b", "a;b", "/abs", "x\n"):
+            with self.subTest(bad=bad):
+                rc, out, _, _ = self.run_main("fnx-ue1-dev", bad, {}, "plan")
+                self.assertEqual(rc, 1)
+                self.assertIn(f"::error::fnx-ue1-dev: COMPONENT {bad!r} is not a component name", out)
+                self.assertEqual(self.described, ["aws-iam-role/ci-plan"])  # COMPONENT is never described
+
+    def test_a_required_dns_identity_makes_a_consumer(self):
+        """E4f0 D3: auth.identities.<settings.dns.profile, else dns-primary>.required, whatever the component."""
+        role = {("aws-iam-role/dns-plan-dev", "fnx-ue1-network"): dns_role("plan", "dev")}
+        for profile, identities, arn in ((None, {"dns-primary": {"required": True}}, True),
+                                         ("dns-net", {"dns-net": {"required": "true"}}, True),
+                                         ("dns-net", {"dns-primary": {"required": True}}, False),
+                                         (None, {"dns-primary": {"required": False}}, False)):
+            with self.subTest(profile=profile, identities=identities):
+                probe = consumer("probe", "dev")
+                probe["settings"]["dns"]["profile"] = profile
+                probe["auth"] = {"identities": identities}
+                rc, _, err, _ = self.run_main("fnx-ue1-dev", "probe", {("probe", "fnx-ue1-dev"): probe, **role}, "plan")
+                want = f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-plan-dev" if arn else ""
+                self.assertEqual((rc, err), (0, f"fnx-ue1-dev: dns_arn={want}\n"))
+        bad = consumer("probe", "dev")
+        bad["auth"] = {"identities": {"dns-primary": {"required": "yes"}}}
+        rc, out, _, _ = self.run_main("fnx-ue1-dev", "probe", {("probe", "fnx-ue1-dev"): bad}, "plan")
+        self.assertEqual(rc, 1)
+        self.assertIn("auth.identities.dns-primary.required is 'yes', not a boolean", out)
+        # The lint scripts' pre-scan reports it cleanly too (check-domains reads it through is_dns_consumer).
+        self.assertEqual(ci_apply_role_arn.flag_errors({"s": {"components": {"terraform": {"probe": bad}}}}), [
+            "s: probe auth.identities.dns-primary.required is 'yes', not a boolean (true or false); "
+            "Atmos/Terraform reads only true or false"])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print the CI role ARN and region of stack $STACK (and append arn=<ARN> and region=<region> to $GITHUB_OUTPUT when set).
+"""Print the CI role ARN and region of stack $STACK (and append arn=, region= and dns_arn= to $GITHUB_OUTPUT when set).
 
   --kind apply (default)  terraform-cd.yml
   --kind plan             terraform-ci.yml plans, drift-detection.yml, disaster-recovery.yml
@@ -21,6 +21,14 @@ changes need no edit here; account_id() is the one lookup. check-ci-state-roles.
 the backend's trusted ARNs with this module, so there is one copy of the name.
 The region is the stack's own vars.region (stack_region()), the region its resources live in: CI
 signs in through it, so an EU stack's STS AssumeRoleWithWebIdentity event stays in an EU region.
+With $COMPONENT set to a DNS consumer (is_dns_consumer(): an aws-dns-delegated, a house dns whose
+aws.dns_account assumes a role or uses a profile, or any component requiring the DNS identity), it also derives dns_arn, the ARN of the network account's
+aws-iam-role/dns-<kind>-<stage> in settings.dns.stack (catalog/aws-iam-role/dns-delegation), by the
+same account_id() and role_name(): the role the dns-primary identity assumes (E4f). That role missing or
+disabled fails here, with the instance to enable, not later as Terraform's "failed to get shared config
+profile". Otherwise (no COMPONENT, any other component, every EU stack and lane) dns_arn is empty.
+dns_arn goes to stderr and $GITHUB_OUTPUT only: stdout stays the one CI ARN line. check-domains.py
+holds every enabled consumer to the same derivation, so CI never meets the error on a passing tree.
 """
 import argparse
 import json
@@ -115,6 +123,8 @@ BOOLEAN_VARS = (
     "accessanalyzer_organization_unused_access_enabled", "accessanalyzer_account_enabled",
     "organizations_delegated_administrator_enabled", "organizations_resource_policy_enabled",
     "multi_account_dns_delegation", "create_root_delegation", "enable_logging", "manage_log_resource_policy",
+    # auth.identities.<identity>.required (is_dns_consumer), which flag_errors() scans too; no component has the var
+    "required",
 )
 # The maps of dns zones, and the booleans each entry sets (check-domains, check-data-residency).
 ZONE_MAPS = ("zones", "external_zones")
@@ -135,6 +145,9 @@ def flag_errors(stacks: dict) -> list[str]:
                 variables = instance.get("vars") or {}
                 for var in BOOLEAN_VARS:
                     flag(variables.get(var), f"vars.{var}")
+                identities = (instance.get("auth") or {}).get("identities")
+                for key, identity in sorted(identities.items()) if isinstance(identities, dict) else ():
+                    flag(identity.get("required") if isinstance(identity, dict) else None, f"auth.identities.{key}.required")
                 for zone_map in ZONE_MAPS:
                     zones = variables.get(zone_map)
                     for key, zone in sorted(zones.items()) if isinstance(zones, dict) else ():
@@ -217,6 +230,86 @@ def stack_region(ci: dict) -> str:
     return region
 
 
+# The Atmos auth identity a DNS consumer's second provider uses when settings.dns.profile is unset (E4f0 D5).
+DNS_PROFILE = "dns-primary"
+# A house dns reaches the network account through either input (exclusive: E4f5b moves it to the profile).
+DNS_ACCOUNT_INPUTS = ("dns_account_assume_role_arn", "dns_account_profile_name")
+COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def requires_dns_identity(instance: dict) -> bool:
+    """Whether the instance carries auth.identities.<settings.dns.profile, else dns-primary>.required (E4f0 D3/D4)."""
+    profile = ((instance.get("settings") or {}).get("dns") or {}).get("profile") or DNS_PROFILE
+    identity = ((instance.get("auth") or {}).get("identities") or {}).get(profile)
+    return isinstance(identity, dict) and flag(identity.get("required"), f"auth.identities.{profile}.required") is True
+
+
+def is_dns_consumer(module: str, instance: dict) -> bool:
+    """Whether a deployable instance signs in to the network account's DNS roles: an aws-dns-delegated (aws.primary),
+    a house dns whose aws.dns_account assumes a role or uses a profile (DNS_ACCOUNT_INPUTS, provider.tf), or any
+    component that requires the DNS identity. That required and consumer status agree is check-auth-defaults' (E4f4)."""
+    if not is_deployable(instance):
+        return False
+    variables = instance.get("vars") or {}
+    return (module == "aws-dns-delegated" or (module == "dns" and any(variables.get(k) for k in DNS_ACCOUNT_INPUTS))
+            or requires_dns_identity(instance))
+
+
+def dns_role_ref(consumer: dict, kind: str) -> tuple:
+    """(settings.dns.stack, aws-iam-role/dns-<kind>-<settings.context.stage>): a DNS consumer's role of this kind
+    (stacks/catalog/aws-iam-role/dns-delegation.yaml), in the stack settings.dns.stack names."""
+    settings = consumer.get("settings") or {}
+    stage = (settings.get("context") or {}).get("stage")
+    return (settings.get("dns") or {}).get("stack"), f"aws-iam-role/dns-{kind}-{stage}"
+
+
+def dns_role_arn(role) -> str:
+    """The ARN of a deployable aws-iam-role/dns-<kind>-<stage> instance, named as role_arn() names the CI roles
+    (settings.environment.account_id and role_name()); ValueError, why not, when it is missing, disabled or not nameable."""
+    if not role or not is_deployable(role):
+        raise ValueError("is missing or disabled")
+    if not uses_fullname(role) or (role.get("vars") or {}).get("path", "/") not in (None, "/"):
+        raise ValueError("is not named by its null-label id at path / (use_fullname, path)")
+    account = ((role.get("settings") or {}).get("environment") or {}).get("account_id")
+    if not account:
+        raise ValueError("has no settings.environment.account_id")
+    arn = f"arn:aws:iam::{account}:role/{role_name(role)}"
+    if not ARN.fullmatch(arn):
+        raise ValueError(f"resolved an invalid role ARN {arn!r}")
+    return arn
+
+
+def describe(component: str, stack: str):
+    """`atmos describe component` of one instance (offline), or None when it has none."""
+    try:
+        return json.loads(subprocess.check_output(
+            ["atmos", "describe", "component", component, "-s", stack,
+             "--process-functions=false", "--provenance=false", "--format", "json"]))
+    except subprocess.CalledProcessError:
+        return None
+
+
+def dns_arn_of(stack: str, component: str, kind: str) -> str:
+    """$COMPONENT's DNS role ARN of this kind when it is a DNS consumer, else "" (no COMPONENT, another component,
+    and so every EU stack and lane, which hold none); ValueError, an actionable message, when its role is unusable."""
+    if not component:
+        return ""
+    if not COMPONENT.fullmatch(component):
+        raise ValueError(f"COMPONENT {component!r} is not a component name ({COMPONENT.pattern})")
+    consumer = describe(component, stack)
+    if consumer is None:
+        raise ValueError(f"no {component} instance (atmos describe failed)")
+    if not is_dns_consumer(consumer.get("component") or component, consumer):
+        return ""
+    dns_stack, name = dns_role_ref(consumer, kind)
+    role = describe(name, dns_stack) if isinstance(dns_stack, str) and dns_stack else None
+    try:
+        return dns_role_arn(role)
+    except ValueError as error:
+        raise ValueError(f"{component} needs {name} in {dns_stack} (enabled; settings.dns.stack), which {error}. "
+                         "Enable that instance (catalog/aws-iam-role/dns-delegation) before the consumer") from None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--kind", choices=KINDS, default="apply")
@@ -225,23 +318,22 @@ def main() -> int:
     if not stack:
         print("STACK is required", file=sys.stderr)
         return 1
-    try:
-        ci = json.loads(subprocess.check_output(
-            ["atmos", "describe", "component", INSTANCES[kind], "-s", stack,
-             "--process-functions=false", "--provenance=false", "--format", "json"]))
-    except subprocess.CalledProcessError:
+    ci = describe(INSTANCES[kind], stack)
+    if ci is None:
         print(f"::error::{stack}: no {INSTANCES[kind]} instance (atmos describe failed)")
         return 1
     try:
         arn = role_arn(ci, kind)
         region = stack_region(ci)
+        dns_arn = dns_arn_of(stack, os.environ.get("COMPONENT", ""), kind)
     except (KeyError, ValueError) as error:
         print(f"::error::{stack}: {error}")
         return 1
-    print(f"{stack}: {arn}")  # scripts/check-stack-samples.sh reads the ARN after ": "
+    print(f"{stack}: {arn}", flush=True)  # scripts/check-stack-samples.sh reads the ARN after ": "
+    print(f"{stack}: dns_arn={dns_arn}", file=sys.stderr)
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write(f"arn={arn}\nregion={region}\n")
+            out.write(f"arn={arn}\nregion={region}\ndns_arn={dns_arn}\n")
     return 0
 
 
