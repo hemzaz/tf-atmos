@@ -121,9 +121,12 @@ components:
     # Role-name squatting: an exception by role name holds only while no one
     # else can create or re-trust a role of that name. DenyProtectedRoleTampering
     # lets only the deploy roles create, re-trust, re-policy, retag or delete
-    # the CI roles and OrganizationAccountAccessRole (the CI apply role keeps
-    # managing the CI roles through Terraform; OrganizationAccountAccessRole creates
-    # them at bootstrap). DenyReservedRoleTampering denies the same under
+    # the CI and DNS plan/apply roles and OrganizationAccountAccessRole (the CI
+    # apply role keeps managing them through Terraform; OrganizationAccountAccessRole
+    # creates them at bootstrap), and version, retag or delete those roles'
+    # customer-managed policies (cloudposse/iam-role keeps a role's permissions
+    # in policy/<role id>, not inline; one statement, not a sibling, to stay
+    # within the 5,120 characters). DenyReservedRoleTampering denies the same under
     # aws-reserved/ to every principal: only Identity Center's service-linked
     # role writes there (Identity Center user guide, "Using service-linked
     # roles"), so no deploy role can mint an AWSReservedSSO_AdministratorAccess_
@@ -252,10 +255,22 @@ components:
               - "iam:DeleteRolePermissionsBoundary"
               - "iam:TagRole"
               - "iam:UntagRole"
+              - "iam:CreatePolicyVersion"
+              - "iam:SetDefaultPolicyVersion"
+              - "iam:DeletePolicyVersion"
+              - "iam:DeletePolicy"
+              - "iam:TagPolicy"
+              - "iam:UntagPolicy"
             resources: &protected_roles
               - "arn:aws:iam::*:role/{{ .settings.context.tenant }}-*-ci-apply"
               - "arn:aws:iam::*:role/{{ .settings.context.tenant }}-*-ci-plan"
+              - "arn:aws:iam::*:role/{{ .settings.context.tenant }}-*-dns-plan-*"
+              - "arn:aws:iam::*:role/{{ .settings.context.tenant }}-*-dns-apply-*"
               - "arn:aws:iam::*:role/OrganizationAccountAccessRole"
+              - "arn:aws:iam::*:policy/{{ .settings.context.tenant }}-*-ci-apply"
+              - "arn:aws:iam::*:policy/{{ .settings.context.tenant }}-*-ci-plan"
+              - "arn:aws:iam::*:policy/{{ .settings.context.tenant }}-*-dns-plan-*"
+              - "arn:aws:iam::*:policy/{{ .settings.context.tenant }}-*-dns-apply-*"
             conditions:
               - test: "ArnNotLike"
                 variable: "aws:PrincipalArn"
