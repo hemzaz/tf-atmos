@@ -99,7 +99,17 @@ spec:
       targets:
         - "components/terraform/aws-dns-delegated"
       included_paths: ["**/*.tf", "**/*.md"]
-      excluded_paths: ["**/providers.tf"]
+      excluded_paths: ["**/providers.tf", "**/providers-dns-primary.tf"]
+    # Its aws.primary (the network account's apex) from the component's own
+    # account-map-less mixin in place of src/providers-dns-primary.tf (account-map
+    # iam-roles): profile = var.dns_primary_profile_name, the Atmos auth identity
+    # settings.dns.profile (catalog/aws-dns-delegated/main.yaml, E4f).
+    - component: aws-dns-delegated-dns-mixin
+      source: "github.com/cloudposse-terraform-components/aws-dns-delegated.git//mixins?ref={{ .Version }}"
+      version: "v1.538.1"
+      targets:
+        - "components/terraform/aws-dns-delegated"
+      included_paths: ["providers-dns-primary.tf"]
     # One IAM role per instance: the network account's DNS delegation roles,
     # which each stage's aws-dns-delegated assumes as aws.primary, and each
     # stack's GitHub Actions CI plan and apply roles (stacks/catalog/aws-iam-role;
