@@ -43,9 +43,9 @@
 # first-deploy input). An external IdP would move them to idp_groups.
 #
 # Permission sets: upstream creates its whole set (AdministratorAccess,
-# PowerUserAccess, ReadOnlyAccess, Billing*, DNSAdministratorAccess,
-# RootAccess) whenever the instance is enabled; only the assignments below
-# grant any. RootAccess stays unassigned (OQ8, deferred past E5). The
+# PowerUserAccess, ReadOnlyAccess, Billing*, DNSRecordAdministratorAccess
+# from policy-DNSAdministratorAccess.tf, RootAccess) whenever the instance is
+# enabled; only the assignments below grant any. RootAccess stays unassigned (OQ8, deferred past E5). The
 # Terraform* sets come from the tf_access_* inputs below.
 #
 # Disabled in fnx-gbl-root until Identity Center is enabled and every account
@@ -115,7 +115,12 @@ components:
         # nothing in the core accounts (applied by Managers/DevOps with
         # AdministratorAccess, which core_write trusts; owner decision
         # 2026-11-05); BillingAdmin on BillingAdministratorAccess in the
-        # management account.
+        # management account. Managers and DevOps also hold
+        # DNSRecordAdministratorAccess in the network account: the set their
+        # profiles' dns-primary identity signs in with (owner, E4f4c), so a
+        # human's DNS consumer plan or apply gets Route 53 records, not admin.
+        # dns_account zones (hosting zones in the network account) are outside
+        # dns-primary's scope (DNSRecordAdministratorAccess / dns-apply: records only).
         account_assignments:
           '{{ .settings.context.tenant }}-root':
             groups:
@@ -132,7 +137,12 @@ components:
           '{{ .settings.context.tenant }}-security':
             groups: *core
           '{{ .settings.context.tenant }}-network':
-            groups: *core
+            groups:
+              Managers: &dns
+                permission_sets:
+                  - AdministratorAccess
+                  - DNSRecordAdministratorAccess
+              DevOps: *dns
           '{{ .settings.context.tenant }}-identity':
             groups: *core
           '{{ .settings.context.tenant }}-artifacts':
