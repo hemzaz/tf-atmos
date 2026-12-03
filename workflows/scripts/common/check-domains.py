@@ -679,6 +679,9 @@ WIDENING_INPUTS = {
     "assume_role_policy": "sets a raw assume_role_policy (it replaces principals and assume_role_conditions)",
     "github_oidc_provider_enabled": "trusts GitHub OIDC",
     "eks_oidc_provider_enabled": "trusts an EKS OIDC provider",
+    # aws-scp's DenyProtectedRoleTampering protects policy/<tenant>-*-dns-{plan,apply}-*, the role's id that
+    # cloudposse/iam-role 0.23.0 names the policy by (dns_role_arn already pins the path to /).
+    "policy_name": "sets policy_name, naming its policy outside aws-scp's protected policy/ patterns",
 }
 PRINCIPAL_ARN = "aws:principalarn"
 # The condition operators that limit aws:PrincipalArn to the listed values.
@@ -711,7 +714,8 @@ def widening_errors(role: dict, account_id: Optional[str], kind: str = "apply") 
     tenant = ((role.get("settings") or {}).get("context") or {}).get("tenant")
     errors = [text for key, text in WIDENING_INPUTS.items()
               if (flag_on(variables.get(key)) if key.endswith("_enabled") else
-                  bool(variables.get(key)) if key == "managed_policy_arns" else variables.get(key) is not None)]
+                  bool(variables.get(key)) if key in ("managed_policy_arns", "policy_name") else
+                  variables.get(key) is not None)]
     if not account_id:
         return errors
     conditions = [c for c in variables.get("assume_role_conditions") or []

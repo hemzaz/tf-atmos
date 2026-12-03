@@ -123,7 +123,7 @@ components:
     # lets only the deploy roles create, re-trust, re-policy, retag or delete
     # the CI and DNS plan/apply roles and OrganizationAccountAccessRole (the CI
     # apply role keeps managing them through Terraform; OrganizationAccountAccessRole
-    # creates them at bootstrap), and version, retag or delete those roles'
+    # creates them at bootstrap), and create, version, retag or delete those roles'
     # customer-managed policies (cloudposse/iam-role keeps a role's permissions
     # in policy/<role id>, not inline; one statement, not a sibling, to stay
     # within the 5,120 characters). DenyReservedRoleTampering denies the same under
@@ -255,6 +255,7 @@ components:
               - "iam:DeleteRolePermissionsBoundary"
               - "iam:TagRole"
               - "iam:UntagRole"
+              - "iam:CreatePolicy"
               - "iam:CreatePolicyVersion"
               - "iam:SetDefaultPolicyVersion"
               - "iam:DeletePolicyVersion"

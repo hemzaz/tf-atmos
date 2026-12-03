@@ -969,6 +969,7 @@ class VendoredSigningTest(unittest.TestCase):
             "eks_oidc_provider_enabled": ("true", "trusts an EKS OIDC provider"),
             "assume_role_policy": (json.dumps({"Statement": [{"Effect": "Allow", "Principal": {
                 "AWS": "arn:aws:iam::999999999999:root"}, "Action": "sts:AssumeRole"}]}), "sets a raw assume_role_policy"),
+            "policy_name": ("dns-writer", "sets policy_name"),
         }
         for key, (value, named) in cases.items():
             with self.subTest(key):
@@ -979,7 +980,8 @@ class VendoredSigningTest(unittest.TestCase):
                 self.assertIn(f"the apply role {ROLE} {named}", errors[0])
         stacks = signed_stacks()
         role = stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["vars"]
-        role.update(managed_policy_arns=[], github_oidc_provider_enabled=False, assume_role_policy=None)
+        role.update(managed_policy_arns=[], github_oidc_provider_enabled=False, assume_role_policy=None,
+                    policy_name="")
         self.assertEqual(self.errors(stacks), [])
 
     def test_role_trusting_ci_plan_or_any_principal_fails(self):
@@ -1036,6 +1038,7 @@ class VendoredSigningTest(unittest.TestCase):
             "no condition": (lambda v: v.update(assume_role_conditions=[]), "the CI apply roles included"),
             "managed policy": (lambda v: v.update(managed_policy_arns=["arn:aws:iam::aws:policy/ReadOnlyAccess"]),
                                "attaches managed policies"),
+            "policy_name": (lambda v: v.update(policy_name="dns-reader"), "sets policy_name"),
         }
         for case, (change, named) in cases.items():
             with self.subTest(case):
