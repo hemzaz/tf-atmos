@@ -118,6 +118,29 @@ class ManifestTest(unittest.TestCase):
             with self.subTest(label):
                 self.assertTrue(check.check_manifest(m), label)
 
+    def test_component_own_mixin(self):
+        """A component repository's mixins/ (aws-dns-delegated//mixins), vendored beside its src (E4f5a)."""
+        own = lambda **over: {
+            "component": "access-analyzer-dns-mixin", "version": "v2.0.1", "targets": [TARGET],
+            "source": "github.com/cloudposse-terraform-components/aws-access-analyzer.git//mixins?ref={{ .Version }}",
+            "included_paths": ["providers-dns-primary.tf"], **over}
+        self.assertEqual(check.check_manifest(manifest(source(), own())), [])
+        self.assertEqual(check.check_manifest(manifest(source(), mixin(), own())), [])
+        other_repo = "github.com/cloudposse-terraform-components/aws-x.git//mixins?ref={{ .Version }}"
+        for label, m in {
+            "no owning source": manifest(own()),
+            "other repository": manifest(source(), own(source=other_repo)),
+            "other version": manifest(source(), own(version="v2.0.2")),
+            "named -mixins": manifest(source(), own(component="access-analyzer-mixins")),
+            "other name": manifest(source(), own(component="x-dns-mixin")),
+            "other target": manifest(source(), own(targets=["components/terraform/x"])),
+            "two targets": manifest(source(), own(targets=[TARGET, TARGET])),
+            "glob": manifest(source(), own(included_paths=["*.tf"])),
+            "no files": manifest(source(), own(included_paths=[])),
+        }.items():
+            with self.subTest(label):
+                self.assertTrue(check.check_manifest(m), label)
+
 
 class LockTest(Fixture):
     def errs(self, lck=None):
