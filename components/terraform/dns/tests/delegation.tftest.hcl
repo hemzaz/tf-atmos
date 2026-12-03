@@ -212,3 +212,80 @@ run "null_delegation_ttl_takes_the_default" {
     error_message = "A null delegation_ttl must fall back to the default 30."
   }
 }
+
+# aws.dns_account credentials (provider.tf): dns_account_profile_name (the Atmos
+# auth identity, Cloud Posse's providers-dns-primary pattern) or
+# dns_account_assume_role_arn, never both. A mock provider ignores provider
+# arguments, so these runs prove the inputs' rules and that the network/main DS
+# path (apex lookup plus the DS record through aws.dns_account) plans under
+# each; provider.tf wires the inputs.
+override_data {
+  target = data.aws_route53_zone.external_zones["main"]
+  values = { zone_id = "ZMAIN000000000000000", name = "fnx.example.com", name_servers = ["ns-41.awsdns-41.org"] }
+}
+
+override_data {
+  target = data.aws_route53_zone.dns_account_external_zones["apex"]
+  values = { zone_id = "ZAPEX000000000000000", name = "example.com", name_servers = ["ns-51.awsdns-51.org"] }
+}
+
+run "dns_account_profile_writes_the_ds_into_the_apex" {
+  command = plan
+
+  variables {
+    dns_account_profile_name = "dns-primary"
+    dnssec_enabled           = true
+    external_zones = {
+      main = { name = "fnx.example.com", dnssec_enabled = true, parent_zone = "apex" }
+      apex = { name = "example.com", dns_account = true }
+    }
+  }
+
+  assert {
+    condition = (
+      aws_route53_record.dns_account_records["delegation_ds_main"].type == "DS"
+      && aws_route53_record.dns_account_records["delegation_ds_main"].zone_id == "ZAPEX000000000000000"
+      && length(aws_route53_record.records) == 0
+    )
+    error_message = "With dns_account_profile_name the main zone's DS record lands in the DNS-account apex through aws.dns_account."
+  }
+}
+
+run "dns_account_assume_role_still_writes_the_ds_into_the_apex" {
+  command = plan
+
+  variables {
+    dns_account_assume_role_arn = "arn:aws:iam::222222222222:role/fnx-ue1-network-dns-apply-dev"
+    dnssec_enabled              = true
+    external_zones = {
+      main = { name = "fnx.example.com", dnssec_enabled = true, parent_zone = "apex" }
+      apex = { name = "example.com", dns_account = true }
+    }
+  }
+
+  assert {
+    condition     = aws_route53_record.dns_account_records["delegation_ds_main"].zone_id == "ZAPEX000000000000000"
+    error_message = "The dns_account_assume_role_arn path keeps writing the DS record through aws.dns_account."
+  }
+}
+
+run "dns_account_profile_and_role_are_exclusive" {
+  command = plan
+
+  variables {
+    dns_account_profile_name    = "dns-primary"
+    dns_account_assume_role_arn = "arn:aws:iam::222222222222:role/fnx-ue1-network-dns-apply-dev"
+  }
+
+  expect_failures = [var.dns_account_profile_name]
+}
+
+run "dns_account_profile_must_not_be_empty" {
+  command = plan
+
+  variables {
+    dns_account_profile_name = ""
+  }
+
+  expect_failures = [var.dns_account_profile_name]
+}

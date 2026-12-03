@@ -14,10 +14,27 @@ variable "assume_role_arn" {
   default     = null
 }
 
+# The two DNS-account credential inputs below read by provider.tf: their
+# descriptions and messages say "the DNS-account provider", never the provider's
+# address. Checkov 3.3.21 parses that address in a string as a reference, so
+# the provider and its own input reference each other, and CKV2_AWS_39 then
+# loses dns_account_zones' link to aws_route53_query_log.dns_account_query_logging
+# (E4f5b; the zone is still query-logged, as query_logging.tftest.hcl shows).
 variable "dns_account_assume_role_arn" {
   type        = string
-  description = "ARN of the IAM role to assume in the DNS account (if using multi-account setup)"
+  description = "ARN of the IAM role the DNS-account provider assumes (if using multi-account setup). Exclusive with dns_account_profile_name."
   default     = null
+}
+
+variable "dns_account_profile_name" {
+  type        = string
+  description = "AWS profile the DNS-account provider signs in with: the Atmos auth identity settings.dns.profile (dns-primary), as Cloud Posse aws-dns-delegated's providers-dns-primary mixin sets dns_primary_profile_name. Exclusive with dns_account_assume_role_arn."
+  default     = null
+
+  validation {
+    condition     = var.dns_account_profile_name == null || (try(trimspace(var.dns_account_profile_name), "") != "" && var.dns_account_assume_role_arn == null)
+    error_message = "Set at most one of dns_account_profile_name and dns_account_assume_role_arn (the DNS-account provider signs in one way); dns_account_profile_name must not be empty."
+  }
 }
 
 variable "root_domain" {
@@ -134,8 +151,8 @@ variable "external_zones" {
   }
 
   validation {
-    condition     = var.dns_account_assume_role_arn != null || alltrue([for z in values(var.external_zones) : z.dns_account == false])
-    error_message = "external_zones.<key>.dns_account needs dns_account_assume_role_arn; without it aws.dns_account is this account."
+    condition     = var.dns_account_assume_role_arn != null || var.dns_account_profile_name != null || alltrue([for z in values(var.external_zones) : z.dns_account == false])
+    error_message = "external_zones.<key>.dns_account needs dns_account_profile_name or dns_account_assume_role_arn; without either aws.dns_account is this account."
   }
 
   validation {
