@@ -438,20 +438,26 @@ class DnsIdentityTest(unittest.TestCase):
         def atmos(cmd, env=None):
             if cmd[1] == "profile":
                 return json.dumps(listed)
+            if "ATMOS_PROFILE" not in env:
+                return json.dumps({"profiles": {"base_path": "p2"}})
             described.append(env["ATMOS_PROFILE"])
             if env["ATMOS_PROFILE"] == "broken":
                 raise auth_defaults.subprocess.CalledProcessError(1, cmd)
             return json.dumps({"auth": {"identities": {"x": {"required": True}}}})
 
         with mock.patch.object(auth_defaults.subprocess, "check_output", atmos), contextlib.redirect_stdout(io.StringIO()) as out, \
-                mock.patch.object(auth_defaults.os.path, "relpath", lambda path: path[3:]):
+                mock.patch.object(auth_defaults.os.path, "relpath", lambda path: path[3:]), \
+                mock.patch.object(auth_defaults.os.path, "isdir", lambda path: path in ("profiles/zz", "p2/managers")):
             roles, paths, errors = auth_defaults.describe_profiles()
         # Once per name (what Atmos loads for it); never github (lint's own), never an xdg one.
         self.assertEqual(described, ["broken", "dotted", "extra", "managers", "zz"])
         self.assertEqual(sorted(roles), ["dotted", "extra", "managers", "zz"])
         self.assertEqual(paths["managers"], "profiles/managers + p2/managers")  # the shadowing copy is named too
-        self.assertEqual(errors, ["profiles/broken: atmos describe config failed (ATMOS_PROFILE=broken)"])
-        self.assertEqual(out.getvalue(), "NOTE /r/u/zz: a user profile also named 'zz'; CI has none, so CI may differ\n")
+        self.assertEqual(errors[1], "profiles/broken: atmos describe config failed (ATMOS_PROFILE=broken)")
+        self.assertEqual(out.getvalue(), "")
+        # An xdg entry of a repo name (found on disk in base_path, .atmos/profiles or profiles/) is an ERROR; "mine" has none.
+        self.assertEqual(errors[:1], ["repo profile zz is shadowed by a user profile (/r/u/zz): "
+                                      "unset XDG_CONFIG_HOME or remove it to check the repo copy"])
         found = " ".join(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary", paths=paths))
         self.assertIn(".atmos/profiles/dotted: auth.identities.x.required: true", found)
         self.assertIn("profiles/zz: auth.identities.x.required: true", found)

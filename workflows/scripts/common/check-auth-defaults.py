@@ -38,7 +38,7 @@ ERROR, each naming the file, the key and the fix:
     Its identity P (E4f0 D1) must be `aws/assume-role` chained `via.identity` from a provider identity
     (ci), its role from `!env ATMOS_CI_DNS_ROLE_ARN` the same way; no other identity may chain.
   - another role profile (each one `atmos profile list` finds in the repo: profiles.base_path, .atmos/profiles/,
-    profiles/; never a user xdg one, which only gets a NOTE when it shares a repo name) with a `required`; managers or devops
+    profiles/; a user xdg one that shares a repo name is an ERROR, it hides the repo copy) with a `required`; managers or devops
     (DNS_ROLES) without P as an `aws/permission-set` of DNS_PERMISSION_SETS in <tenant>-network, by account name,
     never id; any other role defining P; a profile Atmos cannot describe. An empty settings.dns.profile fails.
 A stack-level finding is reported once per stack. Every component type is walked; abstract
@@ -279,8 +279,9 @@ def check_role_profiles(config: dict, roles: dict, profile: str, accounts: set =
 def describe_profiles() -> tuple[dict, dict, list[str]]:
     """({role: config}, {role: path}, errors): `atmos describe config` under every repository profile `atmos profile
     list` finds: atmos.yaml's profiles.base_path (configurable, the highest precedence), .atmos/profiles/ and profiles/,
-    any YAML file in the folder; but the CI one (github, which lint describes as --profile-config). Only a user profile
-    (xdg, ~/.config/atmos) is left out: no repository content. One describe per name checks what Atmos loads for it."""
+    any YAML file in the folder (a name found in an earlier location shadows the later ones; base_path does not replace
+    profiles/); but the CI one (github, which lint describes as --profile-config). A user profile (xdg, ~/.config/atmos)
+    has no repository content, but one sharing a repo name hides that copy from the list: ERROR, checked on disk. One describe per name checks what Atmos loads for it."""
     roles, paths, errors = {}, {}, []
     try:
         listed = json.loads(subprocess.check_output(["atmos", "profile", "list", "--format", "json"]))
@@ -290,9 +291,18 @@ def describe_profiles() -> tuple[dict, dict, list[str]]:
     for entry in repo:
         name = entry.get("Name") or ""
         paths[name] = " + ".join(filter(None, (paths.get(name), os.path.relpath(entry.get("Path") or name))))
-    for entry in listed or []:  # a local user profile of a repo name can make this run differ from CI's
-        if entry.get("LocationType") == "xdg" and entry.get("Name") in paths:
-            print(f"NOTE {entry.get('Path')}: a user profile also named {entry['Name']!r}; CI has none, so CI may differ")
+    try:  # profiles.base_path as Atmos loads it, with no profile selected
+        base = (json.loads(subprocess.check_output(["atmos", "describe", "config", "--format", "json"],
+                                                   env={k: v for k, v in os.environ.items() if k != "ATMOS_PROFILE"}))
+                .get("profiles") or {}).get("base_path")
+    except (subprocess.CalledProcessError, ValueError, AttributeError):
+        return roles, paths, ["atmos describe config failed: no role profile was checked"]
+    for entry in listed or []:
+        # Atmos loads the first location by precedence and lists one entry per name, so an xdg entry hides a repo copy.
+        name, repo_dirs = entry.get("Name") or "", [d for d in (base, ".atmos/profiles", "profiles") if d]
+        if entry.get("LocationType") == "xdg" and name != "github" and any(os.path.isdir(os.path.join(d, name)) for d in repo_dirs):
+            errors.append(f"repo profile {name} is shadowed by a user profile ({entry.get('Path')}): "
+                          "unset XDG_CONFIG_HOME or remove it to check the repo copy")
     for name in sorted(paths):
         try:
             output = subprocess.check_output(["atmos", "describe", "config", "--format", "json"],

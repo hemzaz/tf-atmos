@@ -44,7 +44,8 @@ instance (disabled ones too, which E3e enables):
     may create or re-trust that role, then act as it) is exempt from that Deny too, in the account
     the role is pinned to (a principal arn:aws:iam::*:role/X acts in its own account, so only
     those in account A can create a role pinned to A); patterns compare by IAM glob (* and ?
-    only); action names compare case-insensitively;
+    only); action names compare exactly, case-insensitively, so a wildcard such as iam:*Policy*
+    is reported as missing (fails closed): list each action;
   - no aws-scp/security-services-* instance is enabled while the stack's aws-identity-center is
     disabled (until Identity Center is applied, OrganizationAccountAccessRole runs the accounts);
   - no target has more than four (AWS allows five per target, FullAWSAccess included);
@@ -113,7 +114,7 @@ SQUAT_ACTIONS = ("iam:CreateRole", "iam:UpdateAssumeRolePolicy", "iam:PutRolePol
                  "iam:AttachRolePolicy", "iam:DeleteRole")
 # What a role-protection Deny must deny on the protected roles' customer-managed policies (create, re-version, delete).
 POLICY_ACTIONS = ("iam:CreatePolicy", "iam:CreatePolicyVersion", "iam:SetDefaultPolicyVersion",
-                  "iam:DeletePolicyVersion", "iam:DeletePolicy")
+                  "iam:DeletePolicyVersion", "iam:DeletePolicy", "iam:TagPolicy", "iam:UntagPolicy")
 # tags.Account values with no aws-account instance, and why no SCP reaches them.
 UNMATCHED_ACCOUNTS = {
     "root": "the management account, which SCPs never apply to",

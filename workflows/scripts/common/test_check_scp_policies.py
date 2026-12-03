@@ -317,6 +317,16 @@ class PolicyPairing(unittest.TestCase):
         self.assertEqual(len(errs), 1, errs)
         self.assertIn("does not deny " + ", ".join(check.POLICY_ACTIONS), errs[0])
 
+    def test_tag_policy_is_required_and_a_wildcard_is_not_enough(self):
+        """E4f5d: TagPolicy/UntagPolicy match the catalog; matching is exact, so iam:*Policy* fails closed."""
+        self.assertIn("iam:TagPolicy", check.POLICY_ACTIONS)
+        self.assertIn("iam:UntagPolicy", check.POLICY_ACTIONS)
+        for action in ("iam:TagPolicy", "iam:UntagPolicy"):
+            weak = dict(PROTECT, Action=[a for a in PROTECT["Action"] if a != action])
+            self.assertIn(f"does not deny {action},", check.pairing_findings("p", [weak])[0])
+        wild = dict(PROTECT, Action=ROLE_ACTIONS + ["iam:*Policy*"])
+        self.assertEqual(len(check.pairing_findings("p", [wild])), 1)
+
     def test_non_protection_statement_is_ignored(self):
         self.assertEqual(check.pairing_findings("p", [dict(PROTECT, Action=["iam:TagRole"])]), [])
 
