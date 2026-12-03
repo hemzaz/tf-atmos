@@ -4,7 +4,9 @@ Route53 hosted zones, records, health checks, traffic policies and private-zone 
 associations. A zone's `parent_zone` makes the component write its NS delegation record into
 the parent zone of the same instance (Cloud Posse `dns-delegated`'s pattern).
 `multi_account_dns_delegation` moves zones without `vpc_associations` to the `aws.dns_account`
-provider.
+provider. `aws.dns_account` signs in to the DNS (network) account with `dns_account_profile_name`,
+an Atmos auth identity (Cloud Posse `aws-dns-delegated`'s `providers-dns-primary` mixin), or by
+assuming `dns_account_assume_role_arn`, kept for compatibility; a validation fails both at once.
 
 ## Wiring
 
@@ -22,6 +24,11 @@ different component (`network`).
   `eks-addons` (`zone_ids`, external-dns and cert-manager). `zone_ids` and `zone_name_servers`
   map `external_zones` keys too, so these readers of `zone_ids.main` stay as they are when a
   stage's `main` moves to `external_zones` (its `aws-dns-delegated` enabled).
+- When that move happens (E6b), `network/main` sets `dns_account_profile_name:
+  '{{ .settings.dns.profile }}'` and `auth.identities.dns-primary.required: true`, as
+  `aws-dns-delegated` does: CI chains `dns-primary` from `ci` into the stage's
+  `aws-iam-role/dns-<plan|apply>-<stage>` (`ci-apply-role-arn.py` counts either input as a DNS
+  consumer), and managers and devops get `DNSRecordAdministratorAccess` in `<tenant>-network`.
 
 Zones (`<d>` = `settings.environment.domain_name`): `network/main` holds `main` = `<d>` and
 private `internal` = `internal.<d>`; `network/services` holds `services.<d>` and
@@ -88,12 +95,18 @@ private `internal` = `internal.<d>`; `network/services` holds `services.<d>` and
 - `external_zones` names public zones another component creates, such as a vendored Cloud Posse
   `aws-dns-delegated`/`aws-dns-primary` zone, which ships with no DNSSEC and no query logging.
   Each entry is found by `zone_id` or by name lookup, in this account or (`dns_account`) the
-  DNS account (needs `dns_account_assume_role_arn`), never created, and must be public. A record's
+  DNS account (needs `dns_account_profile_name` or `dns_account_assume_role_arn`), never created, and must be public. A record's
   `zone_name` may name one. Per entry, `dnssec_enabled` signs it with this instance's key (needs the
   instance's `dnssec_enabled`; DS in `ds_records`, and `parent_zone`, never a private zone, gets it), and `enable_query_logging`
   logs it to a log group and key this instance creates. A zone takes one query logging config, so
   only one component may log it. Keys must differ from `zones` keys.
 - Records in a DNS-account zone can only reference health checks from the main account.
+- `dns-primary` (`DNSRecordAdministratorAccess`, or CI's `dns-<plan|apply>-<stage>`) reads zones
+  and writes records only: the lookup of a `dns_account` external zone and the NS/DS records
+  written into it. `dns_account` zones, that is hosting zones in the network account
+  (`multi_account_dns_delegation`), and signing or query-logging a `dns_account` external zone (KMS
+  keys, log groups, resource policies there) are outside its scope and fail with access denied
+  under it; that zone's owner (`network/primary` for the apex) signs and logs it.
 - `workflows/scripts/common/check-domains.py` (run by `validate-all`) requires every record name
   to sit in its zone and not inside a more specific public zone of the stack, every nested
   public zone to be delegated from its parent, and every enabled `aws-dns-primary`/
