@@ -7,9 +7,14 @@
 # settings.environment.domain_name = <stage>.<apex> (dev, staging, prod; the
 # label before the first dot is the subdomain, the rest the apex) and writes its
 # NS record into the apex (catalog/aws-dns-primary/main, fnx-ue1-network) as
-# aws.primary, which assumes aws-iam-role/dns-delegation
-# (providers-dns-primary_override.tf). This replaces the manual child NS
-# record that prod's network/main used to carry. Imported with network/main by
+# aws.primary. That provider is Cloud Posse's account-map-less mixin
+# (vendor.yaml aws-dns-delegated-dns-mixin): profile =
+# dns_primary_profile_name, the Atmos auth identity settings.dns.profile
+# (dns-primary), which CI chains from ci into this stage's
+# aws-iam-role/dns-<plan|apply>-<stage> in settings.dns.stack (the derive's
+# dns_arn, ci-apply-role-arn.py). The identity is required here only
+# (auth below), so no other component signs in to the network account. This
+# replaces the manual child NS record that prod's network/main used to carry. Imported with network/main by
 # catalog/network/main (dev, staging) and main-prod-data-plane (fnx-ue1-prod;
 # fnx-ue2-prod writes into fnx-ue1-prod's zones and has none).
 #
@@ -25,7 +30,8 @@
 #   external_zones:
 #     main: {name: <domain_name>, dnssec_enabled: true, enable_query_logging: true, parent_zone: apex}
 #     apex: {name: <apex>, dns_account: true}
-# with dns_account_assume_role_arn set to the delegation role, so the zone's DS
+# with dns_account_assume_role_arn set to this stage's
+# aws-iam-role/dns-apply-<stage>, so the zone's DS
 # record lands in the apex beside its NS record; check-domains.py fails the
 # enable otherwise (the zone held twice, or unsigned).
 # =============================================================================
@@ -43,9 +49,17 @@ components:
         inherits:
           - vendored
           - account-map-bypass
+      # Atmos templates neither this key nor a profile's (E4f0 D5): it is
+      # settings.dns.profile literally, and check-domains.py and
+      # check-auth-defaults.py fail any other key or a missing one.
+      auth:
+        identities:
+          dns-primary:
+            required: true
       vars:
         enabled: true
         name: dns-delegated
+        dns_primary_profile_name: '{{ .settings.dns.profile }}'
         zone_config:
           - subdomain: '{{ (splitn "." 2 .settings.environment.domain_name)._0 }}'
             zone_name: '{{ (splitn "." 2 .settings.environment.domain_name)._1 }}'

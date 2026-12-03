@@ -56,11 +56,14 @@ their CKV2_AWS_38/39 entries in scripts/check-checkov-allowlist.py), so every de
 (public) must be an external_zones entry (by name, or a zone_id following to it) of a deployable
 dns instance of its stack with dnssec_enabled (and the instance's dnssec_enabled) and
 enable_query_logging, and no zone of an instance. Those instances, and aws-iam-role, run without
-account-map (Cloud Posse Evolution 4): account_map_enabled false. A deployable aws-dns-delegated
-then assumes account_map.iam_role_arn_templates["dns-delegation"] as aws.primary, which must be
-the ARN of the deployable aws-iam-role/dns-apply-<settings.context.stage> in settings.dns.stack
-as ci-apply-role-arn.py derives it (dns_arn, kind apply), of this stage's account, whose policy lets
-it write the zone's NS records (route53:ChangeResourceRecordSetsNormalizedRecordNames, counted from
+account-map (Cloud Posse Evolution 4): account_map_enabled false. A deployable aws-dns-delegated's
+aws.primary is Cloud Posse's providers-dns-primary mixin (profile = dns_primary_profile_name): that
+var must be settings.dns.profile and the instance must carry auth.identities.<settings.dns.profile>.required,
+so Atmos signs it in as that identity, which CI chains into the derived dns_arn (ci-apply-role-arn.py;
+check-auth-defaults.py holds the identity). A dns_primary_profile_name or dns_account_profile_name set on
+any instance, disabled too, must be settings.dns.profile. Its apply-kind role, the deployable
+aws-iam-role/dns-apply-<settings.context.stage> in settings.dns.stack, must be of this stage's account,
+with a policy that lets it write the zone's NS records (route53:ChangeResourceRecordSetsNormalizedRecordNames, counted from
 Allow statements only), and its CI plans' aws-iam-role/dns-plan-<stage> there must be deployable. Every
 other DNS consumer (ci-apply-role-arn.py is_dns_consumer: a house dns with dns_account_assume_role_arn or
 dns_account_profile_name, or a component requiring the DNS identity) needs both kinds' roles derivable
@@ -516,10 +519,11 @@ def duplicate_errors(stacks: dict) -> list[str]:
     return errors
 
 
-# Cloud Posse's account-map-less components (vendor.yaml *-mixins) and the static-map key of the
-# role aws-dns-delegated's aws.primary assumes (its providers-dns-primary_override.tf).
+# Cloud Posse's account-map-less components (vendor.yaml *-mixins).
 BYPASS_MODULES = (PRIMARY, DELEGATED, "aws-iam-role")
-DELEGATION_ROLE_KEY = "dns-delegation"
+# The vars naming the Atmos auth identity a DNS consumer's second provider signs in as: aws-dns-delegated's
+# aws.primary (Cloud Posse's providers-dns-primary mixin) and the house dns's aws.dns_account.
+PROFILE_VARS = ("dns_primary_profile_name", "dns_account_profile_name")
 RECORD_NAMES_KEY = "route53:ChangeResourceRecordSetsNormalizedRecordNames"
 
 
@@ -873,6 +877,27 @@ def private_zone_errors(stacks: dict) -> list[str]:
     return errors
 
 
+def profile_errors(module: str, instance: dict) -> list[str]:
+    """A profile var (PROFILE_VARS) that is not settings.dns.profile, and for a deployable aws-dns-delegated, its
+    dns_primary_profile_name unset or not required: the mixin's default (core-dns/terraform) is no identity here."""
+    profile = ((instance.get("settings") or {}).get("dns") or {}).get("profile")
+    variables, errors = instance.get("vars") or {}, []
+    wanted = [k for k in PROFILE_VARS if variables.get(k) is not None]
+    if module == DELEGATED and check_dependencies.is_deployable(instance) and "dns_primary_profile_name" not in wanted:
+        wanted.append("dns_primary_profile_name")
+    if not wanted:
+        return []
+    if not isinstance(profile, str) or not profile:
+        return [f"settings.dns.profile is {profile!r}: set the DNS identity's name (stacks/orgs/fnx/_defaults.yaml)"]
+    errors += [f"{key} {variables.get(key)!r} is not settings.dns.profile {profile!r}: the second provider must sign in "
+               "as the DNS identity CI chains into the derived dns_arn" for key in wanted if variables.get(key) != profile]
+    identity = ((instance.get("auth") or {}).get("identities") or {}).get(profile)
+    if module == DELEGATED and check_dependencies.is_deployable(instance) and (identity or {}).get("required") is not True:
+        errors.append(f"auth.identities.{profile}.required is not true: Atmos would not sign in as {profile}, so "
+                      "aws.primary would find no profile (catalog/aws-dns-delegated/main.yaml)")
+    return errors
+
+
 def vendored_dns_errors(stacks: dict) -> list[str]:
     """Unsigned or unlogged vendored zones, account-map lookups, a wrong aws.primary role, and the DNS roles."""
     errors, stages = [], delegated_stages(stacks)
@@ -881,6 +906,8 @@ def vendored_dns_errors(stacks: dict) -> list[str]:
         for name, instance in sorted(instances.items()):
             module = check_dependencies.module_name(name, instance)
             variables, where = instance.get("vars") or {}, f"{stack_name}: {name}"
+            if (instance.get("metadata") or {}).get("type") != "abstract":
+                errors += [f"{where}: {p}" for p in profile_errors(module, instance)]
             # Every other consumer (a house dns's aws.dns_account, a required DNS identity): both kinds must derive.
             if module != DELEGATED and ci_apply_role_arn.is_dns_consumer(module, instance):
                 for kind in ci_apply_role_arn.KINDS:
@@ -902,14 +929,12 @@ def vendored_dns_errors(stacks: dict) -> list[str]:
                 continue
             label, plan, _, problem = stage_role(stacks, instance, "plan")
             errors += [] if plan else [f"{where}: {label} {problem}: this stage's CI plans could not read the apex zone"]
-            # aws.primary's role is exactly this stage's apply role, the derive's apply dns_arn (ci-apply-role-arn.py),
-            # so dns_role_errors holds its trust and policy. The template goes with E4f5's move to dns-primary.
-            label, role, derived, problem = stage_role(stacks, instance, "apply")
-            arn = ((variables.get("account_map") or {}).get("iam_role_arn_templates") or {}).get(DELEGATION_ROLE_KEY)
-            if role is None or derived != arn:
-                why = f"derived dns_arn {derived!r}" if derived else f"which {problem}"
-                errors.append(f"{where}: account_map.iam_role_arn_templates.{DELEGATION_ROLE_KEY} {arn!r} is not the ARN "
-                              f"of {label}, deployable ({why}): aws.primary must assume this stage's apply role")
+            # aws.primary's apply role is exactly this stage's, the derive's apply dns_arn (ci-apply-role-arn.py), the
+            # one source of its ARN (profile_errors ties the profile to it), so dns_role_errors holds its trust and policy.
+            label, role, arn, problem = stage_role(stacks, instance, "apply")
+            if role is None:
+                errors.append(f"{where}: {label} {problem}: aws.primary ({DELEGATED}'s dns_primary_profile_name) has "
+                              "no apply role to sign in to")
                 continue
             allowed = record_names(role)
             errors += [f"{where}: zone {z.name}: the delegation role {arn} does not allow it in {RECORD_NAMES_KEY}"
