@@ -13,7 +13,10 @@ dns-primary identity's role of the job's own kind) and ATMOS_AUTH_REALM (one per
 sign-in fails closed instead of reusing an older credentials section; E4f0 D2), at step level, on the signed-in
 step only; the plan derive step gets the job's COMPONENT (TARGETS "component"), the others none.
 E4f6b: a job that plans or deploys whole stacks derives with --stack-dns (TARGETS "stack_dns"), so dns_arn is the role of
-the stack's DNS consumers; a plan-kind job never derives an apply role. The effective env of a step is workflow env + job
+the stack's DNS consumers; a plan-kind job never derives an apply role. terraform-cd.yml's deploy and dispatch carry
+both DNS keys too (the dispatch's COMPONENT on its derive and Run steps only, never job-level); in-vpc.yml carries
+neither: its persistent self-hosted `run` job never runs a DNS consumer, so it has no realm to clean up. The
+effective env of a step is workflow env + job
 env + step env, so each level is read. The slicer reads block-style YAML only, so flow-style or aliased
 `env:` fails. Comment lines are ignored everywhere (a comment cannot reach a step).
 """
@@ -68,8 +71,10 @@ TARGETS = {
     ("drift-detection.yml", "detect-drift"): target("Plan (detailed exit code)", {"STACK", "COMPONENTS", "TFSTATE_ACCESS"}, "plan",
                                                     realm="drift", stack_dns=True),
     ("disaster-recovery.yml", "disaster-recovery"): target("Run DR workflow", set(), "plan", realm="dr"),
-    ("terraform-cd.yml", "deploy-affected"): target("Deploy affected components", {"BASE_SHA"}, "apply", token=SECRETS_TOKEN),
-    ("terraform-cd.yml", "dispatch"): target("Run", {"TFSTATE_ACCESS"}, PER_ACTION, token=SECRETS_TOKEN),
+    ("terraform-cd.yml", "deploy-affected"): target("Deploy affected components", {"BASE_SHA"}, "apply", token=SECRETS_TOKEN,
+                                                    realm="cd-deploy", stack_dns=True),
+    ("terraform-cd.yml", "dispatch"): target("Run", {"COMPONENT", "TFSTATE_ACCESS"}, PER_ACTION, token=SECRETS_TOKEN,
+                                             realm="cd-dispatch", component="${{ inputs.component }}", stack_dns=True),
     ("in-vpc.yml", "start"): target("Start one runner (the pool's +1 start policy)", {"ASG"}, "apply", region=POOL_REGION),
     ("in-vpc.yml", "run"): target("Run", set(), "apply", token=JOB_TOKEN),
 }
@@ -264,7 +269,11 @@ class CiAuthWorkflowTest(unittest.TestCase):
         self.assertEqual(shared_realms(path.read_text() for path in sorted(WORKFLOWS.glob("*.y*ml"))), [])
         self.assertEqual({key: TARGETS[key]["component"] for key in DNS_TARGETS}, {
             ("terraform-ci.yml", "plan"): "${{ matrix.component }}", ("drift-detection.yml", "detect-drift"): None,
-            ("disaster-recovery.yml", "disaster-recovery"): None})
+            ("disaster-recovery.yml", "disaster-recovery"): None, ("terraform-cd.yml", "deploy-affected"): None,
+            ("terraform-cd.yml", "dispatch"): "${{ inputs.component }}"})
+        # Per file: CD's two signed steps carry the DNS keys, in-vpc.yml's none (no DNS consumer runs in the cluster).
+        self.assertEqual({name: sum(1 for workflow, _ in DNS_TARGETS if workflow == name) for name in FILES}, {
+            "disaster-recovery.yml": 1, "drift-detection.yml": 1, "in-vpc.yml": 0, "terraform-cd.yml": 2, "terraform-ci.yml": 1})
 
     def test_every_signed_in_step_selects_the_ci_identity(self):
         for name, text in self.texts.items():
@@ -450,7 +459,11 @@ class CiAuthWorkflowTest(unittest.TestCase):
                       "ATMOS_CI_DNS_ROLE_ARN is not", DNS_TARGETS)
 
     def test_the_whole_stack_jobs_derive_with_stack_dns(self):
-        self.assertEqual(sorted(k for k, v in TARGETS.items() if v["stack_dns"]), [("drift-detection.yml", "detect-drift")])
+        self.assertEqual(sorted(k for k, v in TARGETS.items() if v["stack_dns"]), [
+            ("drift-detection.yml", "detect-drift"), ("terraform-cd.yml", "deploy-affected"), ("terraform-cd.yml", "dispatch")])
+        deploy = ("terraform-cd.yml", "deploy-affected")
+        self.bad(deploy, lambda t: edit_job(t, deploy, lambda j: j.replace(" --kind apply --stack-dns\n", " --kind apply\n", 1)),
+                 "--kind apply --stack-dns")
         drift, plan = ("drift-detection.yml", "detect-drift"), ("terraform-ci.yml", "plan")
         # Dropped from a whole-stack job, or added to the per-component plan, either fails.
         self.bad(drift, lambda t: edit_job(t, drift, lambda j: j.replace(" --kind plan --stack-dns\n", " --kind plan\n", 1)),
@@ -517,8 +530,8 @@ class CiAuthWorkflowTest(unittest.TestCase):
 
     def test_negative_dns_keys_assigned_in_run_text(self):
         for prefix in ("ATMOS_CI_DNS_ROLE_ARN=arn:aws:iam::1:role/x ", "ATMOS_AUTH_REALM=old "):
-            self.each(lambda j, k: re.sub(r"(?m)^(\s*(?:run: )?)(atmos (?:terraform|workflow)\b)", lambda m: m.group(1) + prefix + m.group(2),
-                                          j, count=1), "assigns an auth key or token", DNS_TARGETS)
+            self.each(lambda j, k: re.sub(r"(?m)^(\s*(?:run: )?)(atmos (?:terraform|workflow)\b|bash workflows/\S*deploy-component\.sh)",
+                                          lambda m: m.group(1) + prefix + m.group(2), j, count=1), "assigns an auth key or token", DNS_TARGETS)
 
     def test_workflow_calls_pass_the_identity_flag(self):
         workflow_calls = [k for k, v in TARGETS.items() if "atmos workflow" in code(self.texts[k[0]][slice(*job_span(self.texts[k[0]], k[1]))])]

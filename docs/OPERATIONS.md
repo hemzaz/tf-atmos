@@ -388,23 +388,27 @@ carries `auth.identities.dns-primary.required: true`, so Atmos also signs in the
 (the key `settings.dns.profile` names) as a secondary identity for its Terraform `profile`. In CI,
 `profiles/github`'s `dns-primary` chains from `ci` into its stage's network role
 `aws-iam-role/dns-<kind>-<stage>` in `settings.dns.stack`: `ATMOS_CI_DNS_ROLE_ARN`, the derive step's
-`dns_arn`, of the job's own kind (a plan job gets the read-only `dns-plan-<stage>`, which only that stage's
-`ci-plan` can assume; CD's deploy gets `dns-apply-<stage>`). The derive emits it only for `COMPONENT` set to a DNS consumer
-(the `terraform-ci.yml` plan passes its matrix component); otherwise `dns_arn` is empty. Humans get
+`dns_arn`, of the job's own kind (a plan job gets the read-only `dns-plan-<stage>`, which only that stage account's
+`*-ci-plan` roles can assume; CD's deploy gets `dns-apply-<stage>`). The derive emits it for `COMPONENT` set to a DNS consumer
+(the `terraform-ci.yml` plan passes its matrix component, the CD dispatch its `component` input). Jobs that plan or deploy
+whole stacks (drift, the CD deploy loop, a CD dispatch without a component) pass `--stack-dns`: `dns_arn` is then the
+role of the stack's enabled DNS consumers, which share one stage and `settings.dns.stack`. Otherwise `dns_arn` is empty. Humans get
 `dns-primary` from the `managers` and `devops` profiles (`DNSRecordAdministratorAccess` in `<tenant>-network`).
 Atmos treats a failed secondary sign-in as non-fatal, and Terraform would then use any `[dns-primary]`
 section left in Atmos' credentials file. Each signed step therefore also sets its own
 `ATMOS_AUTH_REALM` (`<job>-<run id>-<attempt>-<matrix index>`), so those files start empty and a failed sign-in
-fails the plan. The plan, drift and DR steps carry both keys (`test_ci_auth_workflows.py` pins them); CD
-follows in E4f6b, and `in-vpc.yml` carries neither (no DNS consumer runs in the cluster). Drift and DR derive per
-stack, without `COMPONENT`, so a DNS consumer's drift plan fails until the derive takes the stack's
-component list (E4f6b, before E6b enables the consumers). Errors:
+fails the plan. The realm is per job (and matrix leg), not per step: within a job every step and loop
+iteration shares it, and the stack and kind (so the role) are the same throughout. The plan, drift, DR and CD steps carry both keys
+(`test_ci_auth_workflows.py` pins them): CD's deploy (`--kind apply --stack-dns`, realm `cd-deploy-…`) and dispatch
+(the plan role for a plan, the apply role for a deploy, realm `cd-dispatch-…`). `in-vpc.yml` carries neither: no DNS
+consumer runs in the cluster, so its persistent self-hosted runners never get a realm to clean up. DR derives without
+`COMPONENT` or `--stack-dns` (its checks plan no DNS consumer). Errors:
 
 - `WARN atmos-auth: Failed to authenticate additional identity (non-fatal) identity=dns-primary`, then Terraform's
   `Error: failed to get shared config profile, dns-primary`: the DNS role is missing or disabled, or
   `ATMOS_CI_DNS_ROLE_ARN` is unset (`assume_role is required in principal` in the WARN). Enable
-  `aws-iam-role/dns-<kind>-<stage>` in `settings.dns.stack`, or give the derive step the job's `COMPONENT`.
-  With the role missing or disabled, the derive step usually fails first: `<component> needs aws-iam-role/dns-<kind>-<stage> in <stack>`.
+  `aws-iam-role/dns-<kind>-<stage>` in `settings.dns.stack`, or give the derive step the job's `COMPONENT` (or `--stack-dns`).
+  With the role missing or disabled, the derive step usually fails first: `<component>[, ...] need(s) aws-iam-role/dns-<kind>-<stage> in <stack>`.
 - With the DNS ARN unset, Terraform can write a partial planfile (`-out`) before it exits 1. Go by the exit
   code, never by the file: the drift loop counts it as failed and never reads it.
 - Humans: `Identity "dns-primary" is not configured` means the profile defines no `dns-primary`
