@@ -25,6 +25,7 @@ CONFIG = {"profiles": {}, "auth": AUTH}
 
 
 ROLE_ARN = "arn:aws:iam::000000000000:role/lint"
+DNS_ROLE_ARN = "arn:aws:iam::000000000000:role/lint-dns"
 CI_PROFILE_AUTH = {
     "providers": {"github-oidc": {"kind": "github/oidc", "spec": {"audience": "sts.amazonaws.com"}}},
     "identities": {
@@ -33,25 +34,34 @@ CI_PROFILE_AUTH = {
             "via": {"provider": "github-oidc"},
             # what Atmos resolves `!env ATMOS_CI_ROLE_ARN` to under the lint's dummy value
             "principal": {"assume_role": ROLE_ARN, "region": "us-east-1"},
-        }
+        },
+        # E4f0 D1: chained from ci, `!env ATMOS_CI_DNS_ROLE_ARN` under the lint's second dummy
+        "dns-primary": {"kind": "aws/assume-role", "via": {"identity": "ci"},
+                        "principal": {"assume_role": DNS_ROLE_ARN, "region": "us-east-1"}},
     },
 }
+# What `ATMOS_PROFILE=<role> atmos describe config` adds for each human role profile (E4f0 D1)
+SSO_DNS = {"kind": "aws/permission-set", "via": {"provider": "fnx-sso"},
+           "principal": {"name": "AdministratorAccess", "account": {"name": "fnx-network"}}}
+ROLES = {role: {"auth": {"identities": {**AUTH["identities"], "fnx-dev/administratoraccess": {"default": True}, **extra}}}
+         for role, extra in (("managers", {"dns-primary": SSO_DNS}), ("devops", {"dns-primary": SSO_DNS}), ("developers", {}))}
 
 
-def with_profile(config, role=ROLE_ARN):
+def with_profile(config, role=ROLE_ARN, dns_role=DNS_ROLE_ARN):
     """`atmos describe config` with the CI profile merged into atmos.yaml's auth (role: what the env resolves to)."""
     merged = copy.deepcopy(config)
     auth = merged.setdefault("auth", {})
     for kind, entries in copy.deepcopy(CI_PROFILE_AUTH).items():
         auth.setdefault(kind, {}).update(entries)
     auth["identities"]["ci"]["principal"]["assume_role"] = role
+    auth["identities"]["dns-primary"]["principal"]["assume_role"] = dns_role
     return merged
 
 
-def check_profile(config, merged, unset=None):
-    """check_profile with the env-unset describe defaulting to a clean profile's (an empty role)."""
-    unset = unset if unset is not None else with_profile(config, role="")
-    return auth_defaults.check_profile(config, merged, unset, ROLE_ARN)
+def check_profile(config, merged, unset=None, profile="dns-primary"):
+    """check_profile with the env-unset describe defaulting to a clean profile's (empty roles)."""
+    unset = unset if unset is not None else with_profile(config, role="", dns_role="")
+    return auth_defaults.check_profile(config, merged, unset, ROLE_ARN, DNS_ROLE_ARN, profile)
 
 
 def flag(auth, kind, name, key):
@@ -60,8 +70,9 @@ def flag(auth, kind, name, key):
     return auth
 
 
-def component(auth=AUTH, **metadata):
-    return {"metadata": metadata, "atmos_stack_file": "orgs/fnx/dev/us-east-1", "auth": auth}
+def component(auth=AUTH, module=None, variables=None, profile=None, **metadata):
+    return {"metadata": metadata, "atmos_stack_file": "orgs/fnx/dev/us-east-1", "auth": auth, "component": module,
+            "vars": variables or {}, "settings": {"dns": {"profile": profile} if profile else {}, "context": {"tenant": "fnx"}}}
 
 
 def stacks(**components):
@@ -175,15 +186,16 @@ class AuthDefaultsTest(unittest.TestCase):
             for name, content in (
                 ("config", config),
                 ("profile", profile_config),
-                ("unset", with_profile(config, role="")),
+                ("unset", with_profile(config, role="", dns_role="")),
             ):
                 paths.append(pathlib.Path(tmp, name))
                 paths[-1].write_text(json.dumps(content))
             out = io.StringIO()
-            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(document))), contextlib.redirect_stdout(out):
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(document))), contextlib.redirect_stdout(out), \
+                    mock.patch.object(auth_defaults, "describe_profiles", lambda _: (ROLES, [])):
                 code = auth_defaults.main(
-                    ["--config", str(paths[0]), "--profile-config", str(paths[1]),
-                     "--profile-config-unset", str(paths[2]), "--role-arn", ROLE_ARN]
+                    ["--config", str(paths[0]), "--profile-config", str(paths[1]), "--profile-config-unset",
+                     str(paths[2]), "--role-arn", ROLE_ARN, "--dns-role-arn", DNS_ROLE_ARN]
                 )
         return code, out.getvalue().splitlines()[-1]
 
@@ -200,7 +212,8 @@ class AuthDefaultsTest(unittest.TestCase):
             merged["auth"] = flag(merged["auth"], flag_kind, name, key)
             errors = check_profile(CONFIG, merged)
             self.assertEqual(len(errors), 1, errors)
-            self.assertTrue(errors[0].endswith(f"atmos.yaml: auth.{flag_kind}.{name}.{key}: true: remove it; CI selects the identity with ATMOS_IDENTITY=ci"), errors[0])
+            fix = auth_defaults.REQUIRED_FIX if key == "required" else "CI selects the identity with ATMOS_IDENTITY=ci"
+            self.assertTrue(errors[0].endswith(f"atmos.yaml: auth.{flag_kind}.{name}.{key}: true: remove it; {fix}"), errors[0])
 
     def test_ci_profile_default_in_atmos_yaml_is_not_blamed_on_the_profile(self):
         base = {"auth": flag(AUTH, "identities", "local-aws", "default")}
@@ -233,7 +246,7 @@ class AuthDefaultsTest(unittest.TestCase):
     def test_ci_profile_literal_hidden_as_the_env_default_fails(self):
         hidden = "arn:aws:iam::111111111111:role/x"
         merged = with_profile(CONFIG)  # env set: the default is not used, so it looks clean
-        errors = check_profile(CONFIG, merged, with_profile(CONFIG, role=hidden))  # env unset: the literal shows
+        errors = check_profile(CONFIG, merged, with_profile(CONFIG, role=hidden, dns_role=""))  # env unset: the literal shows
         self.assertEqual(len(errors), 1, errors)
         self.assertIn(f"to '{hidden}' with it unset", errors[0])
         self.assertIn("with no default and no literal ARN", errors[0])
@@ -258,22 +271,27 @@ class AuthDefaultsTest(unittest.TestCase):
         self.assertIn("adds `profiles` outside `auth`", errors[0])
 
     def test_main_reads_the_expected_role_from_the_env_when_no_flag(self):
-        with mock.patch.dict(os.environ, {"ATMOS_CI_ROLE_ARN": ROLE_ARN}), mock.patch.object(
+        env = {"ATMOS_CI_ROLE_ARN": ROLE_ARN, "ATMOS_CI_DNS_ROLE_ARN": DNS_ROLE_ARN}
+        with mock.patch.dict(os.environ, env), mock.patch.object(auth_defaults, "describe_profiles", lambda _: (ROLES, [])), mock.patch.object(
             sys, "stdin", io.StringIO(json.dumps(region_stacks("us-east-1")))
         ), contextlib.redirect_stdout(io.StringIO()) as out, tempfile.TemporaryDirectory() as tmp:
             paths = []
-            for name, content in (("a", REGION_CONFIG), ("b", with_profile(REGION_CONFIG)), ("c", with_profile(REGION_CONFIG, role=""))):
+            for name, content in (("a", REGION_CONFIG), ("b", with_profile(REGION_CONFIG)), ("c", with_profile(REGION_CONFIG, "", ""))):
                 paths.append(pathlib.Path(tmp, name))
                 paths[-1].write_text(json.dumps(content))
             args = ["--config", str(paths[0]), "--profile-config", str(paths[1]), "--profile-config-unset", str(paths[2])]
             self.assertEqual(auth_defaults.main(args), 0, out.getvalue())
-        with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit):
-            auth_defaults.main(args)
+        # No DNS dummy, or the CI one reused (a dns-primary reading ATMOS_CI_ROLE_ARN would pass): refused.
+        for env in ({}, {"ATMOS_CI_ROLE_ARN": ROLE_ARN}, {"ATMOS_CI_ROLE_ARN": ROLE_ARN, "ATMOS_CI_DNS_ROLE_ARN": ROLE_ARN}):
+            with mock.patch.dict(os.environ, env, clear=True), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                auth_defaults.main(args)
 
     def test_profile_that_adds_nothing_fails(self):
         errors = check_profile(CONFIG, CONFIG)
-        self.assertEqual(len(errors), 1)
-        self.assertIn("adds no auth provider or no identity", errors[0])
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("no auth.identities.dns-primary (settings.dns.profile)", errors[0])
+        self.assertIn("adds no auth provider or no identity", errors[1])
 
     def test_main_fails_on_a_bad_ci_profile_and_names_it(self):
         merged = with_profile(CONFIG)
@@ -301,6 +319,119 @@ class AuthDefaultsTest(unittest.TestCase):
         _, summary = self.main(both, region_stacks("eu-west-1"))
         self.assertTrue(summary.startswith("2 auth problem(s): a committed default breaks CI"))
         self.assertIn("; the Identity Center provider's region", summary)
+
+
+REQUIRED = {"identities": {**AUTH["identities"], "dns-primary": {"required": True}}}
+
+
+class DnsIdentityTest(unittest.TestCase):
+    """E4f0 D1/D4/D5: the one `required`, its key, and the DNS identity in every profile."""
+
+    def stack_errors(self, instance):
+        return run(CONFIG, stacks(**{"aws-dns-delegated": instance}))
+
+    def one(self, errors):
+        self.assertEqual(len(errors), 1, errors)
+        return errors[0]
+
+    def test_required_on_a_dns_consumer_passes_whether_enabled_or_not(self):
+        for enabled in (True, False, "false"):
+            for instance in (component(REQUIRED, "aws-dns-delegated", enabled=enabled),
+                             component(REQUIRED, "dns", {"dns_account_profile_name": "dns-primary"}, enabled=enabled),
+                             component({"identities": {"dns-net": {"required": "true"}}}, "aws-dns-delegated",
+                                       profile="dns-net", enabled=enabled)):
+                with self.subTest(enabled=enabled, instance=instance):
+                    self.assertEqual(self.stack_errors(instance), [])
+        # The other way round, gated on enabled consumers: a disabled one need not carry it yet.
+        self.assertEqual(self.stack_errors(component(AUTH, "aws-dns-delegated", enabled=False)), [])
+        self.assertIn("aws-dns-delegated is an enabled DNS consumer without auth.identities.dns-primary.required",
+                      *self.stack_errors(component(AUTH, "aws-dns-delegated")))
+
+    def test_required_elsewhere_fails_with_the_pinned_fix(self):
+        on_ci = {"identities": {**REQUIRED["identities"], "ci": {"required": True}}}
+        for name, instance, key in (("eks/main", component(REQUIRED, "eks"), "dns-primary"),
+                                    ("eks/main", component(REQUIRED, "dns", enabled=False), "dns-primary"),
+                                    ("aws-dns-delegated", component(on_ci, "aws-dns-delegated"), "ci")):
+            with self.subTest(name=name, key=key):
+                errors = run(CONFIG, stacks(**{name: instance}))
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"fnx-ue1-dev: auth.identities.{key}.required: true in the stack's auth section", errors[0])
+                self.assertTrue(errors[0].endswith(auth_defaults.REQUIRED_FIX), errors[0])
+
+    def test_a_key_other_than_settings_dns_profile_fails(self):
+        errors = self.stack_errors(component(REQUIRED, "aws-dns-delegated", profile="dns-net"))
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("aws-dns-delegated is an enabled DNS consumer without auth.identities.dns-net.required", errors[0])
+        self.assertIn("auth.identities.dns-primary.required: true in the stack's auth section", errors[1])
+        document = region_stacks("us-east-1")
+        self.assertEqual(AuthDefaultsTest.main(self, REGION_CONFIG, document)[0], 0)
+        document["fnx-ue1-dev"]["components"]["terraform"]["vpc/main"]["settings"]["dns"]["profile"] = "dns-net"
+        self.assertEqual(AuthDefaultsTest.main(self, REGION_CONFIG, document)[0], 1)  # two values of settings.dns.profile
+
+    def test_ci_profile_dns_identity_must_chain_from_ci_with_its_env_role(self):
+        for change, why in (({"via": {"provider": "github-oidc"}}, "the one chained identity is dns-primary"),
+                            ({"via": {"identity": "dns-primary"}}, "the one chained identity is dns-primary"),
+                            ({"kind": "aws/permission-set"}, "the one chained identity is dns-primary"),
+                            ({"principal": {"assume_role": "arn:aws:iam::123456789012:role/x"}}, "no literal ARN"),
+                            ({"principal": {"assume_role": ROLE_ARN}}, "!env ATMOS_CI_DNS_ROLE_ARN"),
+                            ({"required": True}, auth_defaults.REQUIRED_FIX)):
+            with self.subTest(change=change):
+                merged = with_profile(CONFIG)
+                merged["auth"]["identities"]["dns-primary"].update(change)
+                self.assertIn(why, self.one(check_profile(CONFIG, merged)))
+        hidden = with_profile(CONFIG, role="", dns_role="arn:aws:iam::111111111111:role/x")  # a literal as the !env default
+        self.assertIn("to 'arn:aws:iam::111111111111:role/x' with it unset", self.one(check_profile(CONFIG, with_profile(CONFIG), hidden)))
+        errors = check_profile(CONFIG, with_profile(CONFIG), profile="dns-net")  # the key is not settings.dns.profile
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("no auth.identities.dns-net (settings.dns.profile)", errors[0])
+
+    def test_role_profiles_define_the_dns_identity_by_account_name_only_where_d1_says(self):
+        self.assertEqual(auth_defaults.check_role_profiles(CONFIG, ROLES, "dns-primary"), [])
+        literal_id = {**SSO_DNS, "principal": {"name": "AdministratorAccess", "account": {"name": "fnx-network", "id": "1"}}}
+        other_account = {**SSO_DNS, "principal": {"name": "AdministratorAccess", "account": {"name": "fnx-dev"}}}
+        other_set = {**SSO_DNS, "principal": {"name": "ReadOnlyAccess", "account": {"name": "fnx-network"}}}
+        pinned = "principal.name one of AdministratorAccess, principal.account.name fnx-network and no account id"
+        for role, identity, why in (("managers", None, "dns-primary must be kind aws/permission-set"),  # None: undefined
+                                    ("devops", literal_id, pinned), ("devops", other_account, pinned), ("managers", other_set, pinned),
+                                    ("managers", {**SSO_DNS, "required": True}, auth_defaults.REQUIRED_FIX),
+                                    ("developers", SSO_DNS, "but only managers, devops")):
+            with self.subTest(role=role, identity=identity):
+                roles = copy.deepcopy(ROLES)
+                roles[role]["auth"]["identities"]["dns-primary"] = identity
+                error = self.one(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary"))
+                self.assertTrue(error.startswith(f"profiles/{role}: ") and why in error, error)
+
+
+    def test_an_empty_settings_dns_profile_fails(self):
+        document = stacks(**{"vpc/main": component(), "eks/main": component()})
+        for name in ("eks/main", "vpc/main"):
+            document["fnx-ue1-dev"]["components"]["terraform"][name]["settings"]["dns"]["profile"] = ""
+        names, tenants, errors = auth_defaults.profile_names(document)
+        self.assertEqual((names, tenants), ({"dns-primary"}, {"fnx"}))
+        self.assertEqual(errors, ["settings.dns.profile is empty in 2 instance(s), e.g. fnx-ue1-dev: eks/main: set it, or"
+                                  " remove it for dns-primary (stacks/orgs/fnx/_defaults.yaml)"])
+
+    def test_every_folder_with_a_yaml_file_is_a_profile_and_a_failed_describe_is_an_error(self):
+        """Atmos loads any YAML in profiles/<role>/, atmos.yaml or not (#578 review: profiles/zz/auth.yaml)."""
+        described = []
+
+        def describe(cmd, env):
+            described.append(env["ATMOS_PROFILE"])
+            if env["ATMOS_PROFILE"] == "broken":
+                raise auth_defaults.subprocess.CalledProcessError(1, cmd)
+            return json.dumps({"auth": {"identities": {"x": {"required": True}}}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in ("github/atmos.yaml", "managers/atmos.yaml", "zz/auth.yaml", "nested/sub/x.yml",
+                         "broken/atmos.yaml", "notes/README.md"):
+                pathlib.Path(tmp, path).parent.mkdir(parents=True, exist_ok=True)
+                pathlib.Path(tmp, path).write_text("auth: {}\n")
+            with mock.patch.object(auth_defaults.subprocess, "check_output", describe):
+                roles, errors = auth_defaults.describe_profiles(tmp)
+        self.assertEqual(described, ["broken", "managers", "nested", "zz"])  # never github (lint's own), never notes/
+        self.assertEqual(sorted(roles), ["managers", "nested", "zz"])
+        self.assertEqual(errors, ["profiles/broken: atmos describe config failed (ATMOS_PROFILE=broken)"])
+        self.assertIn("profiles/zz: auth.identities.x.required: true", " ".join(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary")))
 
 
 if __name__ == "__main__":
