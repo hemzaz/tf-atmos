@@ -38,8 +38,9 @@
 # the job's OIDC token, so the job keeps `id-token: write`, becomes the stack's
 # plan role) and ATMOS_CI_ROLE_ARN from the derive step (on pull_request that
 # step is PR-controlled too; the trust policy is the boundary, see Residual
-# risk). They are step-level only: the derive and describe steps never load the
-# profile. An identity makes every `atmos` call in its step authenticate (a few
+# risk), plus ATMOS_CI_DNS_ROLE_ARN (the derive's dns_arn, the dns-primary
+# identity's plan role) and a per-job ATMOS_AUTH_REALM. They are step-level
+# only: the derive and describe steps never load the profile. An identity makes every `atmos` call in its step authenticate (a few
 # extra STS calls, harmless), and Atmos disables IMDS for the subprocess.
 # test_ci_auth_workflows.py pins all of this.
 #
@@ -790,18 +791,24 @@ jobs:
       # Every stack is planned with ITS OWN aws-iam-role/ci-plan role, in its own
       # account: the only principal its stage's read-only state role trusts.
       # Production's is trusted only for the master subject (D3).
+      # COMPONENT: a DNS consumer also gets dns_arn, its stage's network
+      # aws-iam-role/dns-plan-<stage> (empty for any other component).
       - id: role
         name: Resolve the stack's CI plan role
         env:
           STACK: ${{ matrix.stack }}
+          COMPONENT: ${{ matrix.component }}
         run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind plan
       # TFSTATE_ACCESS=read makes the stack backend assume a READ-only state
       # role (stacks/orgs/fnx/_defaults.yaml): the prod one for a prod stack,
       # the non-prod one otherwise. That role cannot write a .tflock object, so
       # the plan runs with -lock=false, as drift-detection.yml does: a plan
       # never needs the lock, and a PR plan must never block an apply.
-      # The four ATMOS_* keys sign this step in through Atmos auth (the `github`
-      # profile's `ci` identity); they are on this step only, never the job.
+      # The six ATMOS_* keys sign this step in through Atmos auth (the `github`
+      # profile's `ci` identity, and its `dns-primary` for a DNS consumer); they
+      # are on this step only, never the job. The per-job ATMOS_AUTH_REALM starts
+      # Atmos' credential files empty, so a failed dns-primary sign-in fails
+      # closed instead of reusing an old section (docs/OPERATIONS.md, CI auth).
       - name: Plan
         id: plan
         env:
@@ -812,6 +819,8 @@ jobs:
           ATMOS_IDENTITY: ci
           ATMOS_CI_ROLE_ARN: ${{ steps.role.outputs.arn }}
           ATMOS_CI_REGION: ${{ steps.role.outputs.region }}
+          ATMOS_CI_DNS_ROLE_ARN: ${{ steps.role.outputs.dns_arn }}
+          ATMOS_AUTH_REALM: ci-plan-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: atmos terraform plan "$COMPONENT" -s "$STACK" -- -lock=false
       - name: Comment plan summary on the PR
         if: always() && github.event_name == 'pull_request' && steps.plan.outputs.summary != ''
