@@ -42,7 +42,7 @@ CI_PROFILE_AUTH = {
 }
 # What `ATMOS_PROFILE=<role> atmos describe config` adds for each human role profile (E4f0 D1)
 SSO_DNS = {"kind": "aws/permission-set", "via": {"provider": "fnx-sso"},
-           "principal": {"name": "AdministratorAccess", "account": {"name": "fnx-network"}}}
+           "principal": {"name": "DNSRecordAdministratorAccess", "account": {"name": "fnx-network"}}}
 ROLES = {role: {"auth": {"identities": {**AUTH["identities"], "fnx-dev/administratoraccess": {"default": True}, **extra}}}
          for role, extra in (("managers", {"dns-primary": SSO_DNS}), ("devops", {"dns-primary": SSO_DNS}), ("developers", {}))}
 
@@ -192,7 +192,7 @@ class AuthDefaultsTest(unittest.TestCase):
                 paths[-1].write_text(json.dumps(content))
             out = io.StringIO()
             with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(document))), contextlib.redirect_stdout(out), \
-                    mock.patch.object(auth_defaults, "describe_profiles", lambda _: (ROLES, [])):
+                    mock.patch.object(auth_defaults, "describe_profiles", lambda: (ROLES, {}, [])):
                 code = auth_defaults.main(
                     ["--config", str(paths[0]), "--profile-config", str(paths[1]), "--profile-config-unset",
                      str(paths[2]), "--role-arn", ROLE_ARN, "--dns-role-arn", DNS_ROLE_ARN]
@@ -272,7 +272,7 @@ class AuthDefaultsTest(unittest.TestCase):
 
     def test_main_reads_the_expected_role_from_the_env_when_no_flag(self):
         env = {"ATMOS_CI_ROLE_ARN": ROLE_ARN, "ATMOS_CI_DNS_ROLE_ARN": DNS_ROLE_ARN}
-        with mock.patch.dict(os.environ, env), mock.patch.object(auth_defaults, "describe_profiles", lambda _: (ROLES, [])), mock.patch.object(
+        with mock.patch.dict(os.environ, env), mock.patch.object(auth_defaults, "describe_profiles", lambda: (ROLES, {}, [])), mock.patch.object(
             sys, "stdin", io.StringIO(json.dumps(region_stacks("us-east-1")))
         ), contextlib.redirect_stdout(io.StringIO()) as out, tempfile.TemporaryDirectory() as tmp:
             paths = []
@@ -387,12 +387,15 @@ class DnsIdentityTest(unittest.TestCase):
 
     def test_role_profiles_define_the_dns_identity_by_account_name_only_where_d1_says(self):
         self.assertEqual(auth_defaults.check_role_profiles(CONFIG, ROLES, "dns-primary"), [])
-        literal_id = {**SSO_DNS, "principal": {"name": "AdministratorAccess", "account": {"name": "fnx-network", "id": "1"}}}
-        other_account = {**SSO_DNS, "principal": {"name": "AdministratorAccess", "account": {"name": "fnx-dev"}}}
-        other_set = {**SSO_DNS, "principal": {"name": "ReadOnlyAccess", "account": {"name": "fnx-network"}}}
-        pinned = "principal.name one of AdministratorAccess, principal.account.name fnx-network and no account id"
+        dns_set = "DNSRecordAdministratorAccess"
+        literal_id = {**SSO_DNS, "principal": {"name": dns_set, "account": {"name": "fnx-network", "id": "1"}}}
+        other_account = {**SSO_DNS, "principal": {"name": dns_set, "account": {"name": "fnx-dev"}}}
+        pinned = f"principal.name one of {dns_set}, principal.account.name fnx-network and no account id"
+        sets = [{**SSO_DNS, "principal": {"name": name, "account": {"name": "fnx-network"}}}
+                for name in ("AdministratorAccess", "ReadOnlyAccess", "DNSAdministratorAccess")]  # E4f4c: the DNS set only
         for role, identity, why in (("managers", None, "dns-primary must be kind aws/permission-set"),  # None: undefined
-                                    ("devops", literal_id, pinned), ("devops", other_account, pinned), ("managers", other_set, pinned),
+                                    ("devops", literal_id, pinned), ("devops", other_account, pinned),
+                                    *(("managers", wrong, pinned) for wrong in sets),
                                     ("managers", {**SSO_DNS, "required": True}, auth_defaults.REQUIRED_FIX),
                                     ("developers", SSO_DNS, "but only managers, devops")):
             with self.subTest(role=role, identity=identity):
@@ -400,7 +403,6 @@ class DnsIdentityTest(unittest.TestCase):
                 roles[role]["auth"]["identities"]["dns-primary"] = identity
                 error = self.one(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary"))
                 self.assertTrue(error.startswith(f"profiles/{role}: ") and why in error, error)
-
 
     def test_an_empty_settings_dns_profile_fails(self):
         document = stacks(**{"vpc/main": component(), "eks/main": component()})
@@ -411,28 +413,55 @@ class DnsIdentityTest(unittest.TestCase):
         self.assertEqual(errors, ["settings.dns.profile is empty in 2 instance(s), e.g. fnx-ue1-dev: eks/main: set it, or"
                                   " remove it for dns-primary (stacks/orgs/fnx/_defaults.yaml)"])
 
-    def test_every_folder_with_a_yaml_file_is_a_profile_and_a_failed_describe_is_an_error(self):
-        """Atmos loads any YAML in profiles/<role>/, atmos.yaml or not (#578 review: profiles/zz/auth.yaml)."""
-        described = []
+    def test_the_stacks_share_exactly_one_tenant(self):
+        """dns-primary's account is <tenant>-network (#578 review): two tenants, or none, name no one account."""
+        document = stacks(**{"vpc/main": component(), "eks/main": component()})
+        self.assertEqual(auth_defaults.profile_names(document)[1:], ({"fnx"}, []))
+        for tenant in ("acme", None):
+            with self.subTest(tenant=tenant):
+                for name in ("eks/main",) if tenant else ("eks/main", "vpc/main"):
+                    document["fnx-ue1-dev"]["components"]["terraform"][name]["settings"]["context"]["tenant"] = tenant
+                errors = auth_defaults.profile_names(document)[2]
+                want = "['acme', 'fnx']" if tenant else "[]"
+                self.assertEqual(errors, [f"settings.context.tenant is {want}: the stacks must share exactly one tenant"])
 
-        def describe(cmd, env):
+    def test_every_repo_profile_atmos_lists_is_described_but_github_and_xdg_ones(self):
+        """`atmos profile list` finds profiles/<role> (any YAML file in it, #578 review: profiles/zz/auth.yaml),
+        .atmos/profiles/<role> (project-hidden) and profiles.base_path (configurable, the highest precedence, #579
+        review: p2/managers shadows profiles/managers); only xdg is skipped. A failed describe or list is an error."""
+        described = []
+        listed = [{"Name": n, "Path": f"/r/{d}/{n}", "LocationType": t} for n, d, t in (
+            ("github", "profiles", "project"), ("managers", "profiles", "project"), ("zz", "profiles", "project"),
+            ("dotted", ".atmos/profiles", "project-hidden"), ("broken", "profiles", "project"), ("mine", "u", "xdg"),
+            ("managers", "p2", "configurable"), ("extra", "p2", "configurable"), ("zz", "u", "xdg"))]
+
+        def atmos(cmd, env=None):
+            if cmd[1] == "profile":
+                return json.dumps(listed)
             described.append(env["ATMOS_PROFILE"])
             if env["ATMOS_PROFILE"] == "broken":
                 raise auth_defaults.subprocess.CalledProcessError(1, cmd)
             return json.dumps({"auth": {"identities": {"x": {"required": True}}}})
 
-        with tempfile.TemporaryDirectory() as tmp:
-            for path in ("github/atmos.yaml", "managers/atmos.yaml", "zz/auth.yaml", "nested/sub/x.yml",
-                         "broken/atmos.yaml", "notes/README.md"):
-                pathlib.Path(tmp, path).parent.mkdir(parents=True, exist_ok=True)
-                pathlib.Path(tmp, path).write_text("auth: {}\n")
-            with mock.patch.object(auth_defaults.subprocess, "check_output", describe):
-                roles, errors = auth_defaults.describe_profiles(tmp)
-        self.assertEqual(described, ["broken", "managers", "nested", "zz"])  # never github (lint's own), never notes/
-        self.assertEqual(sorted(roles), ["managers", "nested", "zz"])
+        with mock.patch.object(auth_defaults.subprocess, "check_output", atmos), contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(auth_defaults.os.path, "relpath", lambda path: path[3:]):
+            roles, paths, errors = auth_defaults.describe_profiles()
+        # Once per name (what Atmos loads for it); never github (lint's own), never an xdg one.
+        self.assertEqual(described, ["broken", "dotted", "extra", "managers", "zz"])
+        self.assertEqual(sorted(roles), ["dotted", "extra", "managers", "zz"])
+        self.assertEqual(paths["managers"], "profiles/managers + p2/managers")  # the shadowing copy is named too
         self.assertEqual(errors, ["profiles/broken: atmos describe config failed (ATMOS_PROFILE=broken)"])
-        self.assertIn("profiles/zz: auth.identities.x.required: true", " ".join(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary")))
+        self.assertEqual(out.getvalue(), "NOTE /r/u/zz: a user profile also named 'zz'; CI has none, so CI may differ\n")
+        found = " ".join(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary", paths=paths))
+        self.assertIn(".atmos/profiles/dotted: auth.identities.x.required: true", found)
+        self.assertIn("profiles/zz: auth.identities.x.required: true", found)
 
+        def failed(cmd, env=None):
+            raise auth_defaults.subprocess.CalledProcessError(1, cmd)
+
+        with mock.patch.object(auth_defaults.subprocess, "check_output", failed):
+            self.assertEqual(auth_defaults.describe_profiles(),
+                             ({}, {}, ["atmos profile list --format json failed: no role profile was checked"]))
 
 if __name__ == "__main__":
     unittest.main()
