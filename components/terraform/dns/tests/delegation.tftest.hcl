@@ -289,3 +289,14 @@ run "dns_account_profile_must_not_be_empty" {
 
   expect_failures = [var.dns_account_profile_name]
 }
+
+run "multi_account_dns_delegation_needs_dns_account_credentials" {
+  command = plan
+
+  variables {
+    multi_account_dns_delegation = true
+    zones                        = { main = { name = "fnx.example.com" } }
+  }
+
+  expect_failures = [var.multi_account_dns_delegation]
+}

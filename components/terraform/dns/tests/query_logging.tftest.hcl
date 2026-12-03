@@ -248,6 +248,7 @@ run "dns_account_zones_log_in_the_dns_account" {
 
   variables {
     multi_account_dns_delegation = true
+    dns_account_profile_name     = "dns-primary"
     zones = {
       main = { name = "fnx.example.com", enable_query_logging = true }
     }
@@ -425,6 +426,7 @@ run "caller_log_group_must_be_in_the_dns_account_for_dns_account_zones" {
 
   variables {
     multi_account_dns_delegation = true
+    dns_account_profile_name     = "dns-primary"
     zones = {
       main = {
         name                 = "fnx.example.com"
