@@ -425,6 +425,25 @@ class DnsIdentityTest(unittest.TestCase):
                 want = "['acme', 'fnx']" if tenant else "[]"
                 self.assertEqual(errors, [f"settings.context.tenant is {want}: the stacks must share exactly one tenant"])
 
+    def test_shadow_probe_resolves_against_cli_config_path_and_covers_github(self):
+        """#583 review: dirs join cli_config_path (an absolute base_path stays); a user profile named github shadows CI's."""
+        for base, present, shadowed in (("p2", "/cfg/p2/github", True), ("/abs", "/abs/github", True),
+                                        ("p2", "p2/github", False), ("p2", "profiles/github", False)):
+            listed = [{"Name": "github", "Path": "/u/github", "LocationType": "xdg"}]
+
+            def atmos(cmd, env=None):
+                if cmd[1] == "profile":
+                    return json.dumps(listed)
+                return json.dumps({"profiles": {"base_path": base}, "cli_config_path": "/cfg"})
+
+            with self.subTest(base=base, present=present), mock.patch.object(auth_defaults.subprocess, "check_output", atmos), \
+                    mock.patch.object(auth_defaults.os.path, "isdir", lambda path: path == present):
+                roles, paths, errors = auth_defaults.describe_profiles()
+            self.assertEqual((roles, paths), ({}, {}))  # github is never described as a role profile
+            self.assertEqual(len(errors), int(shadowed), errors)
+            if shadowed:
+                self.assertIn("repo profile github is shadowed by a user profile (/u/github)", errors[0])
+
     def test_every_repo_profile_atmos_lists_is_described_but_github_and_xdg_ones(self):
         """`atmos profile list` finds profiles/<role> (any YAML file in it, #578 review: profiles/zz/auth.yaml),
         .atmos/profiles/<role> (project-hidden) and profiles.base_path (configurable, the highest precedence, #579
@@ -439,7 +458,7 @@ class DnsIdentityTest(unittest.TestCase):
             if cmd[1] == "profile":
                 return json.dumps(listed)
             if "ATMOS_PROFILE" not in env:
-                return json.dumps({"profiles": {"base_path": "p2"}})
+                return json.dumps({"profiles": {"base_path": "p2"}, "cli_config_path": "/cfg"})
             described.append(env["ATMOS_PROFILE"])
             if env["ATMOS_PROFILE"] == "broken":
                 raise auth_defaults.subprocess.CalledProcessError(1, cmd)
@@ -447,7 +466,7 @@ class DnsIdentityTest(unittest.TestCase):
 
         with mock.patch.object(auth_defaults.subprocess, "check_output", atmos), contextlib.redirect_stdout(io.StringIO()) as out, \
                 mock.patch.object(auth_defaults.os.path, "relpath", lambda path: path[3:]), \
-                mock.patch.object(auth_defaults.os.path, "isdir", lambda path: path in ("profiles/zz", "p2/managers")):
+                mock.patch.object(auth_defaults.os.path, "isdir", lambda path: path in ("/cfg/profiles/zz", "/cfg/p2/managers")):
             roles, paths, errors = auth_defaults.describe_profiles()
         # Once per name (what Atmos loads for it); never github (lint's own), never an xdg one.
         self.assertEqual(described, ["broken", "dotted", "extra", "managers", "zz"])

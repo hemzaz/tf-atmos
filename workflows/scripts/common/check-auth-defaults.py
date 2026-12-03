@@ -292,15 +292,16 @@ def describe_profiles() -> tuple[dict, dict, list[str]]:
         name = entry.get("Name") or ""
         paths[name] = " + ".join(filter(None, (paths.get(name), os.path.relpath(entry.get("Path") or name))))
     try:  # profiles.base_path as Atmos loads it, with no profile selected
-        base = (json.loads(subprocess.check_output(["atmos", "describe", "config", "--format", "json"],
-                                                   env={k: v for k, v in os.environ.items() if k != "ATMOS_PROFILE"}))
-                .get("profiles") or {}).get("base_path")
+        described = json.loads(subprocess.check_output(["atmos", "describe", "config", "--format", "json"],
+                                                       env={k: v for k, v in os.environ.items() if k != "ATMOS_PROFILE"}))
+        base, root = (described.get("profiles") or {}).get("base_path"), described.get("cli_config_path") or "."
     except (subprocess.CalledProcessError, ValueError, AttributeError):
         return roles, paths, ["atmos describe config failed: no role profile was checked"]
     for entry in listed or []:
         # Atmos loads the first location by precedence and lists one entry per name, so an xdg entry hides a repo copy.
-        name, repo_dirs = entry.get("Name") or "", [d for d in (base, ".atmos/profiles", "profiles") if d]
-        if entry.get("LocationType") == "xdg" and name != "github" and any(os.path.isdir(os.path.join(d, name)) for d in repo_dirs):
+        # Relative to atmos.yaml's directory (cli_config_path) as Atmos resolves them; an absolute base_path stays.
+        name, repo_dirs = entry.get("Name") or "", [os.path.join(root, d) for d in (base, ".atmos/profiles", "profiles") if d]
+        if entry.get("LocationType") == "xdg" and any(os.path.isdir(os.path.join(d, name)) for d in repo_dirs):
             errors.append(f"repo profile {name} is shadowed by a user profile ({entry.get('Path')}): "
                           "unset XDG_CONFIG_HOME or remove it to check the repo copy")
     for name in sorted(paths):
