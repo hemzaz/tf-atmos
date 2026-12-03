@@ -19,7 +19,10 @@
 # github/oidc, then the `ci` identity), not aws-actions/configure-aws-credentials:
 # ATMOS_PROFILE=github, ATMOS_IDENTITY=ci, ATMOS_CI_ROLE_ARN and ATMOS_CI_REGION
 # (the derive step's arn and region outputs) are set on that step only, never on
-# the job. Atmos mints a fresh session per command and disables IMDS for it.
+# the job. A DNS consumer's dns-primary identity also assumes the stack's
+# dns-<kind>-<stage> role (ATMOS_CI_DNS_ROLE_ARN, the derive step's dns_arn of
+# the job's kind), and each signed step has its own ATMOS_AUTH_REALM.
+# Atmos mints a fresh session per command and disables IMDS for it.
 # Every `atmos` call in that step authenticates, `describe` included (a few extra
 # STS calls). GITHUB_TOKEN (Atmos Native CI statuses) is on that step too, and on
 # no other.
@@ -251,9 +254,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # --stack-dns: the loop deploys whole stacks, so dns_arn is the stack's
+      # dns-apply-<stage> role when it has DNS consumers (empty without any),
+      # failing here if that role is missing or disabled.
       - id: role
         name: Resolve the stack's CI apply role
-        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind apply
+        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind apply --stack-dns
       - name: Allow git operations in the container's workspace
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       # One deploy per instance, in same-stack dependency order, stopping at
@@ -269,9 +275,12 @@ jobs:
       # matrix job, unordered; this loop keeps this repo's per-stack order and
       # marker. Absent actions_enabled means enabled here (Cloud Posse: opt-in).
       #
-      # The four ATMOS_* keys sign this step in through Atmos auth (the `github`
+      # The six ATMOS_* keys sign this step in through Atmos auth (the `github`
       # profile's `ci` identity, on this step only); GITHUB_TOKEN is for Atmos
       # Native CI's commit statuses (statuses: write), here and nowhere else.
+      # ATMOS_CI_DNS_ROLE_ARN is the dns-apply role a DNS consumer's dns-primary
+      # identity assumes; the per-job ATMOS_AUTH_REALM makes a failed sign-in a
+      # failed deploy instead of a stale section (docs/OPERATIONS.md, CI auth).
       - name: Deploy affected components
         shell: bash
         env:
@@ -281,6 +290,8 @@ jobs:
           ATMOS_IDENTITY: ci
           ATMOS_CI_ROLE_ARN: ${{ steps.role.outputs.arn }}
           ATMOS_CI_REGION: ${{ steps.role.outputs.region }}
+          ATMOS_CI_DNS_ROLE_ARN: ${{ steps.role.outputs.dns_arn }}
+          ATMOS_AUTH_REALM: cd-deploy-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: |
           set -euo pipefail
           components="$(python3 workflows/scripts/common/ci-components.py --stack "$STACK" --base "$BASE_SHA")"
@@ -393,7 +404,6 @@ jobs:
     env:
       TF_CLI_ARGS_apply: -lock-timeout=10m
       ACTION: ${{ inputs.action }}
-      COMPONENT: ${{ inputs.component }}
       STACK: ${{ inputs.stack }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -405,34 +415,41 @@ jobs:
         run: python3 workflows/scripts/common/ci-stacks.py --check "$STACK"
       # A dispatched plan signs in with the stack's read-only PLAN role (least
       # privilege; it trusts the default branch's sub too), a deploy with the
-      # APPLY role.
+      # APPLY role. dns_arn is of the same kind: the dispatched COMPONENT's DNS
+      # role when it is a DNS consumer, or (no component, --stack-dns) the
+      # stack's. COMPONENT is step-level, never job-level.
       - id: role
         name: Resolve the stack's CI role (plan for a plan, apply for a deploy)
         env:
           ROLE_KIND: ${{ inputs.action == 'plan' && 'plan' || 'apply' }}
-        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind "$ROLE_KIND"
+          COMPONENT: ${{ inputs.component }}
+        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind "$ROLE_KIND" --stack-dns
       - name: Validate stacks
         run: atmos validate stacks
       # Inputs are passed via env (not interpolated into the script) to avoid
       # injection. Hosted-runner instances here (ci-components.py, as in
       # deploy-affected): an empty component runs each in dependency order. An
       # in-vpc component is left to dispatch-in-vpc; an actions_enabled: false
-      # or unknown one is refused. The four ATMOS_* keys sign this step in through
+      # or unknown one is refused. The six ATMOS_* keys sign this step in through
       # Atmos auth (the `github` profile's `ci` identity, on this step only);
       # GITHUB_TOKEN is for Atmos Native CI's commit statuses, here only. A
       # dispatched plan runs as the plan role, so it reads state through the
       # stage's read-only role (TFSTATE_ACCESS=read) and plans with -lock=false,
-      # as terraform-ci.yml does; a deploy leaves TFSTATE_ACCESS unset.
+      # as terraform-ci.yml does; a deploy leaves TFSTATE_ACCESS unset. The DNS
+      # role and the per-job realm are as in deploy-affected.
       - name: Run
         id: run
         shell: bash
         env:
+          COMPONENT: ${{ inputs.component }}
           TFSTATE_ACCESS: ${{ inputs.action == 'plan' && 'read' || '' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ATMOS_PROFILE: github
           ATMOS_IDENTITY: ci
           ATMOS_CI_ROLE_ARN: ${{ steps.role.outputs.arn }}
           ATMOS_CI_REGION: ${{ steps.role.outputs.region }}
+          ATMOS_CI_DNS_ROLE_ARN: ${{ steps.role.outputs.dns_arn }}
+          ATMOS_AUTH_REALM: cd-dispatch-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: |
           set -euo pipefail
           components="$(python3 workflows/scripts/common/ci-components.py --stack "$STACK")"
