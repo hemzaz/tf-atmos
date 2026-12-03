@@ -366,7 +366,7 @@ sets `ATMOS_PROFILE=github`, `ATMOS_IDENTITY=ci`, `ATMOS_CI_ROLE_ARN` (from the 
 `pull_request` that step is PR-controlled too, so the trust policy is the boundary, see the Residual
 risk in `terraform-ci.yml`) and `ATMOS_CI_REGION`. `profiles/github/atmos.yaml` turns the job's OIDC token into
 that role (`github/oidc`, then `aws/assume-role`); the roles and their trust are unchanged. The four
-keys are never job- or workflow-level, and no `GITHUB_TOKEN` is on the plan step
+keys (and the DNS identity's two, below) are never job- or workflow-level, and no `GITHUB_TOKEN` is on the plan step
 (`test_ci_auth_workflows.py` pins both). An identity makes every `atmos` call in its step
 authenticate, `describe` included: a few extra STS calls, harmless. Atmos mints a fresh session per
 command and disables IMDS for the subprocess. `atmos workflow` does not pass `ATMOS_IDENTITY` to its shell steps,
@@ -383,11 +383,41 @@ as `terraform-ci.yml` does. `in-vpc.yml` derives the apply role (`--kind apply`)
 included (see In-cluster components). `atmos workflow`
 steps (`start-runner`, the DR checks) also pass `--identity "$ATMOS_IDENTITY"`.
 
+**DNS identity (E4f).** A DNS consumer (`aws-dns-delegated`, a `dns` whose `aws.dns_account` uses a profile)
+carries `auth.identities.dns-primary.required: true`, so Atmos also signs in the `dns-primary` identity
+(the key `settings.dns.profile` names) as a secondary identity for its Terraform `profile`. In CI,
+`profiles/github`'s `dns-primary` chains from `ci` into its stage's network role
+`aws-iam-role/dns-<kind>-<stage>` in `settings.dns.stack`: `ATMOS_CI_DNS_ROLE_ARN`, the derive step's
+`dns_arn`, of the job's own kind (a plan job gets the read-only `dns-plan-<stage>`, which only that stage's
+`ci-plan` can assume; CD's deploy gets `dns-apply-<stage>`). The derive emits it only for `COMPONENT` set to a DNS consumer
+(the `terraform-ci.yml` plan passes its matrix component); otherwise `dns_arn` is empty. Humans get
+`dns-primary` from the `managers` and `devops` profiles (`DNSRecordAdministratorAccess` in `<tenant>-network`).
+Atmos treats a failed secondary sign-in as non-fatal, and Terraform would then use any `[dns-primary]`
+section left in Atmos' credentials file. Each signed step therefore also sets its own
+`ATMOS_AUTH_REALM` (`<job>-<run id>-<attempt>-<matrix index>`), so those files start empty and a failed sign-in
+fails the plan. The plan, drift and DR steps carry both keys (`test_ci_auth_workflows.py` pins them); CD
+follows in E4f6b, and `in-vpc.yml` carries neither (no DNS consumer runs in the cluster). Drift and DR derive per
+stack, without `COMPONENT`, so a DNS consumer's drift plan fails until the derive takes the stack's
+component list (E4f6b, before E6b enables the consumers). Errors:
+
+- `WARN atmos-auth: Failed to authenticate additional identity (non-fatal) identity=dns-primary`, then Terraform's
+  `Error: failed to get shared config profile, dns-primary`: the DNS role is missing or disabled, or
+  `ATMOS_CI_DNS_ROLE_ARN` is unset (`assume_role is required in principal` in the WARN). Enable
+  `aws-iam-role/dns-<kind>-<stage>` in `settings.dns.stack`, or give the derive step the job's `COMPONENT`.
+  With the role missing or disabled, the derive step usually fails first: `<component> needs aws-iam-role/dns-<kind>-<stage> in <stack>`.
+- With the DNS ARN unset, Terraform can write a partial planfile (`-out`) before it exits 1. Go by the exit
+  code, never by the file: the drift loop counts it as failed and never reads it.
+- Humans: `Identity "dns-primary" is not configured` means the profile defines no `dns-primary`
+  (`developers` has none); use `managers` or `devops`.
+
 **First live check** (after the first deploy; nothing has run these jobs yet), in this order, stopping at
 the first failure: (1) a `drift-detection.yml` `workflow_dispatch` of one dev stack (or the DR
 `dr-status` dispatch), and a `terraform-cd.yml` `workflow_dispatch` with action `plan` of one dev
 component, both signing in through Atmos auth (the CD dispatch plan uses the plan role), (2) a PR plan of a
-dev component, (3) a CD run (a push to the default branch). A failure at the sign-in names the role ARN Atmos tried
+dev component, (3) once E6b enables the DNS consumers: a managers `atmos login`, then
+`atmos terraform plan aws-dns-delegated -s fnx-ue1-dev` (the name-only `dns-primary` permission set resolves
+through Identity Center), then a PR plan of `aws-dns-delegated` in dev (`dns-primary` as `dns-plan-dev`),
+(4) a CD run (a push to the default branch). A failure at the sign-in names the role ARN Atmos tried
 (`Missing 'assume_role'` means `ATMOS_CI_ROLE_ARN` was empty). Humans can always apply through SSO
 (`atmos login`); bootstrap never uses `ci`. Roll back by reverting the PR: the trust is identical,
 so no AWS change is needed. CD and the in-VPC runners roll back the same way: revert the PR that moved

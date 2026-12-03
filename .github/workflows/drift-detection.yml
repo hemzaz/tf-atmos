@@ -157,8 +157,11 @@ jobs:
       # Every instance is planned (keep going) and sorted into clean, drifted
       # (its planfile's JSON changes something) or failed. The step records the
       # result for the issues job and fails only if a plan failed.
-      # The four ATMOS_* keys sign this step in through Atmos auth (the `github`
-      # profile's `ci` identity, on this step only).
+      # The six ATMOS_* keys sign this step in through Atmos auth (the `github`
+      # profile's `ci` identity, on this step only). The derive step plans a
+      # whole stack, so it has no COMPONENT and dns_arn is empty: a DNS consumer's
+      # dns-primary sign-in fails, and the per-job ATMOS_AUTH_REALM keeps that
+      # a failed plan instead of a stale section (docs/OPERATIONS.md, CI auth).
       - name: Plan (detailed exit code)
         shell: bash
         env:
@@ -169,6 +172,8 @@ jobs:
           ATMOS_IDENTITY: ci
           ATMOS_CI_ROLE_ARN: ${{ steps.role.outputs.arn }}
           ATMOS_CI_REGION: ${{ steps.role.outputs.region }}
+          ATMOS_CI_DNS_ROLE_ARN: ${{ steps.role.outputs.dns_arn }}
+          ATMOS_AUTH_REALM: drift-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: |
           set -uo pipefail
           components="$COMPONENTS"

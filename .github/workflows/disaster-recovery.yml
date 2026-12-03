@@ -81,10 +81,14 @@ jobs:
       # ATMOS_IDENTITY does not reach the shell steps of `atmos workflow`
       # (dr-status.sh calls aws directly), so the identity is also passed as
       # --identity; the workflow's steps then get the assumed role's credentials.
+      # ATMOS_CI_DNS_ROLE_ARN (empty: no COMPONENT) and the per-job realm as on
+      # every signed step (docs/OPERATIONS.md, CI auth).
       - name: Run DR workflow
         env:
           ATMOS_PROFILE: github
           ATMOS_IDENTITY: ci
           ATMOS_CI_ROLE_ARN: ${{ steps.role.outputs.arn }}
           ATMOS_CI_REGION: ${{ steps.role.outputs.region }}
+          ATMOS_CI_DNS_ROLE_ARN: ${{ steps.role.outputs.dns_arn }}
+          ATMOS_AUTH_REALM: dr-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
         run: atmos workflow "$ACTION" -f disaster-recovery --identity "$ATMOS_IDENTITY"
