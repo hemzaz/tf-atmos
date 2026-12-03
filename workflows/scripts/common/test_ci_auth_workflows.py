@@ -11,7 +11,9 @@ Native CI needs (TARGETS "token"), on that step only.
 E4f6a: the read-only plan, drift and DR steps also set ATMOS_CI_DNS_ROLE_ARN (only the derive step's dns_arn, the
 dns-primary identity's role of the job's own kind) and ATMOS_AUTH_REALM (one per job, so a failed dns-primary
 sign-in fails closed instead of reusing an older credentials section; E4f0 D2), at step level, on the signed-in
-step only; the plan derive step gets the job's COMPONENT (TARGETS "component"), the others none. The effective env of a step is workflow env + job
+step only; the plan derive step gets the job's COMPONENT (TARGETS "component"), the others none.
+E4f6b: a job that plans or deploys whole stacks derives with --stack-dns (TARGETS "stack_dns"), so dns_arn is the role of
+the stack's DNS consumers; a plan-kind job never derives an apply role. The effective env of a step is workflow env + job
 env + step env, so each level is read. The slicer reads block-style YAML only, so flow-style or aliased
 `env:` fails. Comment lines are ignored everywhere (a comment cannot reach a step).
 """
@@ -49,13 +51,14 @@ STATE_ACCESS_EXPR = "${{ inputs.action == 'plan' && 'read' || '' }}"
 PER_KINDS = {PER_ACTION: (ROLE_KIND_EXPR, STATE_ACCESS_EXPR)}
 
 
-def target(step, own, kind, region=REGION, token=None, realm=None, component=None):
+def target(step, own, kind, region=REGION, token=None, realm=None, component=None, stack_dns=False):
     """step: the signed-in step's name; own: its env keys besides the four auth keys; kind: the derive
     step's --kind; region: ATMOS_CI_REGION's exact value; token: the exact GITHUB_TOKEN value it may carry;
     realm: the ATMOS_AUTH_REALM prefix (the step then carries DNS_KEYS); component: the derive step's exact
-    COMPONENT (None: no COMPONENT reaches it)."""
+    COMPONENT (None: no COMPONENT reaches it); stack_dns: the derive step passes --stack-dns (whole-stack dns_arn)."""
     return {"step": step, "exact": AUTH_KEYS | set(own) | ({"GITHUB_TOKEN"} if token else set()) | (DNS_KEYS if realm else set()),
-            "kind": kind, "region": region, "token": token, "realm": realm and REALM.format(realm), "component": component}
+            "kind": kind, "region": region, "token": token, "realm": realm and REALM.format(realm), "component": component,
+            "stack_dns": stack_dns}
 
 
 # (workflow file, job) -> the signed-in step
@@ -63,7 +66,7 @@ TARGETS = {
     ("terraform-ci.yml", "plan"): target("Plan", {"COMPONENT", "STACK", "TFSTATE_ACCESS"}, "plan", realm="ci-plan",
                                          component="${{ matrix.component }}"),
     ("drift-detection.yml", "detect-drift"): target("Plan (detailed exit code)", {"STACK", "COMPONENTS", "TFSTATE_ACCESS"}, "plan",
-                                                    realm="drift"),
+                                                    realm="drift", stack_dns=True),
     ("disaster-recovery.yml", "disaster-recovery"): target("Run DR workflow", set(), "plan", realm="dr"),
     ("terraform-cd.yml", "deploy-affected"): target("Deploy affected components", {"BASE_SHA"}, "apply", token=SECRETS_TOKEN),
     ("terraform-cd.yml", "dispatch"): target("Run", {"TFSTATE_ACCESS"}, PER_ACTION, token=SECRETS_TOKEN),
@@ -179,7 +182,9 @@ def problems(text: str, key: tuple) -> list:
     if "id-token: write" not in head:
         errs.append("job lacks id-token: write")
     kind = spec["kind"]
-    flag = '"$ROLE_KIND"' if kind in PER_KINDS else kind
+    flag = ('"$ROLE_KIND"' if kind in PER_KINDS else kind) + (" --stack-dns" if spec["stack_dns"] else "")
+    if kind == "plan" and re.search(r"--kind\s+apply\b", job_text):
+        errs.append("a plan job derives an apply role")
     if job_text.count("ci-apply-role-arn.py") != 1 or not re.search(
             rf"- id: role\n(?:        .*\n)*?        run: python3 workflows/scripts/common/ci-apply-role-arn\.py --kind {re.escape(flag)}\n", job_text):
         errs.append(f"no single `role` step deriving the ARN with --kind {flag}")
@@ -399,8 +404,8 @@ class CiAuthWorkflowTest(unittest.TestCase):
                   "step env keys differ")
 
     def test_negative_kind_mismatch_and_missing_id_token(self):
-        self.each(lambda j, k: re.sub(r"--kind (plan|apply)\n", lambda m: f"--kind {'apply' if m.group(1) == 'plan' else 'plan'}\n", j,
-                                      count=1), "--kind", [k for k, v in TARGETS.items() if v["kind"] not in PER_KINDS])
+        self.each(lambda j, k: re.sub(r"--kind (plan|apply)( --stack-dns)?\n",
+                                      lambda m: f"--kind {'apply' if m.group(1) == 'plan' else 'plan'}{m.group(2) or ''}\n", j, count=1), "--kind", [k for k, v in TARGETS.items() if v["kind"] not in PER_KINDS])
         self.each(lambda j, k: j.replace("id-token: write", "id-token: none", 1), "id-token")
         self.each(lambda j, k: j.replace("    steps:\n", "    steps:\n      - id: second\n        run: python3 workflows/scripts/common/"
                                          "ci-apply-role-arn.py --kind plan\n", 1), "single `role` step")
@@ -443,6 +448,21 @@ class CiAuthWorkflowTest(unittest.TestCase):
         for bad in ("${{ inputs.dns_arn }}", "${{ inputs.role }}", ARN, "arn:aws:iam::1:role/x", "${{ vars.DNS_ROLE_ARN }}", ""):
             self.each(lambda j, k: j.replace(f"ATMOS_CI_DNS_ROLE_ARN: {DNS_ARN}", f"ATMOS_CI_DNS_ROLE_ARN: {bad}", 1),
                       "ATMOS_CI_DNS_ROLE_ARN is not", DNS_TARGETS)
+
+    def test_the_whole_stack_jobs_derive_with_stack_dns(self):
+        self.assertEqual(sorted(k for k, v in TARGETS.items() if v["stack_dns"]), [("drift-detection.yml", "detect-drift")])
+        drift, plan = ("drift-detection.yml", "detect-drift"), ("terraform-ci.yml", "plan")
+        # Dropped from a whole-stack job, or added to the per-component plan, either fails.
+        self.bad(drift, lambda t: edit_job(t, drift, lambda j: j.replace(" --kind plan --stack-dns\n", " --kind plan\n", 1)),
+                 "--kind plan --stack-dns")
+        self.bad(plan, lambda t: edit_job(t, plan, lambda j: j.replace(" --kind plan\n", " --kind plan --stack-dns\n", 1)),
+                 "no single `role` step")
+
+    def test_negative_a_plan_job_deriving_an_apply_role(self):
+        for key in [k for k, v in TARGETS.items() if v["kind"] == "plan"]:
+            self.bad(key, lambda t, key=key: edit_job(t, key, lambda j: j.replace("    steps:\n", "    steps:\n      - name: Other\n"
+                                                                                    "        run: echo --kind apply\n", 1)),
+                     "a plan job derives an apply role")
 
     def test_negative_a_plan_job_carrying_an_apply_dns_output(self):
         self.each(lambda j, k: j.replace("    steps:\n", "    steps:\n      - id: apply\n        run: python3 workflows/scripts/common/"

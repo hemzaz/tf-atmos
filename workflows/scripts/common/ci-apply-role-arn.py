@@ -27,6 +27,10 @@ aws-iam-role/dns-<kind>-<stage> in settings.dns.stack (catalog/aws-iam-role/dns-
 same account_id() and role_name(): the role the dns-primary identity assumes (E4f). That role missing or
 disabled fails here, with the instance to enable, not later as Terraform's "failed to get shared config
 profile". Otherwise (no COMPONENT, any other component, every EU stack and lane) dns_arn is empty.
+--stack-dns, with COMPONENT empty, derives dns_arn for the whole stack instead (drift-detection.yml and terraform-cd.yml
+plan or deploy whole stacks): the role of the stack's enabled DNS consumers when it has any, else empty. dns_role_ref()
+reads only stack-level settings, so every consumer of a stack shares one role; consumers naming different roles fail,
+and so does that role missing or disabled, before any plan. With COMPONENT set, --stack-dns changes nothing.
 dns_arn goes to stderr and $GITHUB_OUTPUT only: stdout stays the one CI ARN line. check-domains.py
 holds every enabled consumer to the same derivation, so CI never meets the error on a passing tree.
 """
@@ -295,6 +299,49 @@ def describe(component: str, stack: str):
         return None
 
 
+def consumer_role_arn(consumers: list, dns_stack, name: str) -> str:
+    """The ARN of `name` in `dns_stack`, the role the instances `consumers` sign in to; ValueError, an
+    actionable message, when it is missing, disabled or not nameable (E4f0 D3)."""
+    role = describe(name, dns_stack) if isinstance(dns_stack, str) and dns_stack else None
+    try:
+        return dns_role_arn(role)
+    except ValueError as error:
+        raise ValueError(f"{', '.join(consumers)} {'need' if len(consumers) > 1 else 'needs'} {name} in {dns_stack} (enabled; settings.dns.stack), "
+                         f"which {error}. Enable that instance (catalog/aws-iam-role/dns-delegation) before the consumer") from None
+
+
+def stack_instances(stack: str) -> dict:
+    """The terraform instances of `stack` from `atmos describe stacks` (offline), with what is_dns_consumer() reads."""
+    try:
+        stacks = json.loads(subprocess.check_output(
+            ["atmos", "describe", "stacks", "-s", stack, "--sections", "component,metadata,settings,vars,auth",
+             "--process-functions=false", "--format", "json"]))
+    except subprocess.CalledProcessError:
+        raise ValueError("cannot list the stack's instances (atmos describe stacks failed)") from None
+    if stack not in stacks:
+        raise ValueError("is not a stack Atmos knows")
+    return (stacks[stack].get("components") or {}).get("terraform") or {}
+
+
+def stack_dns_arn_of(stack: str, kind: str) -> str:
+    """The DNS role ARN of this kind shared by the stack's enabled DNS consumers, else "" (no consumer: every EU stack
+    and lane); ValueError when they name different roles or the role is unusable."""
+    instances = stack_instances(stack)
+    refs = {}
+    for name, instance in sorted(instances.items()):
+        instance = instance or {}
+        if is_dns_consumer(instance.get("component") or name, instance):
+            refs.setdefault(dns_role_ref(instance, kind), []).append(name)
+    if not refs:
+        return ""
+    if len(refs) > 1:
+        roles = "; ".join(f"{', '.join(names)} -> {role} in {dns_stack}" for (dns_stack, role), names in sorted(refs.items(), key=str))
+        raise ValueError(f"its DNS consumers need different DNS roles ({roles}); a stack's consumers share "
+                         "settings.context.stage and settings.dns.stack")
+    ((dns_stack, name), consumers), = refs.items()
+    return consumer_role_arn(consumers, dns_stack, name)
+
+
 def dns_arn_of(stack: str, component: str, kind: str) -> str:
     """$COMPONENT's DNS role ARN of this kind when it is a DNS consumer, else "" (no COMPONENT, another component,
     and so every EU stack and lane, which hold none); ValueError, an actionable message, when its role is unusable."""
@@ -308,18 +355,16 @@ def dns_arn_of(stack: str, component: str, kind: str) -> str:
     if not is_dns_consumer(consumer.get("component") or component, consumer):
         return ""
     dns_stack, name = dns_role_ref(consumer, kind)
-    role = describe(name, dns_stack) if isinstance(dns_stack, str) and dns_stack else None
-    try:
-        return dns_role_arn(role)
-    except ValueError as error:
-        raise ValueError(f"{component} needs {name} in {dns_stack} (enabled; settings.dns.stack), which {error}. "
-                         "Enable that instance (catalog/aws-iam-role/dns-delegation) before the consumer") from None
+    return consumer_role_arn([component], dns_stack, name)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--kind", choices=KINDS, default="apply")
-    kind = parser.parse_args().kind
+    parser.add_argument("--stack-dns", action="store_true",
+                        help="with COMPONENT empty, dns_arn is the role of the whole stack's DNS consumers")
+    args = parser.parse_args()
+    kind = args.kind
     stack = os.environ.get("STACK", "")
     if not stack:
         print("STACK is required", file=sys.stderr)
@@ -331,7 +376,8 @@ def main() -> int:
     try:
         arn = role_arn(ci, kind)
         region = stack_region(ci)
-        dns_arn = dns_arn_of(stack, os.environ.get("COMPONENT", ""), kind)
+        component = os.environ.get("COMPONENT", "")
+        dns_arn = stack_dns_arn_of(stack, kind) if args.stack_dns and not component else dns_arn_of(stack, component, kind)
     except (KeyError, ValueError) as error:
         print(f"::error::{stack}: {error}")
         return 1
