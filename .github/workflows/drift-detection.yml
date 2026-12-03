@@ -127,12 +127,15 @@ jobs:
         with:
           persist-credentials: false
       # The stack's own aws-iam-role/ci-plan role, in its own account: the only
-      # principal its stage's read-only state role trusts.
+      # principal its stage's read-only state role trusts. A drift plan covers
+      # the whole stack, so --stack-dns also derives dns_arn, the dns-plan-<stage>
+      # role of the stack's DNS consumers (empty without any), failing here if
+      # that role is missing or disabled.
       - id: role
         name: Resolve the stack's CI plan role
         env:
           STACK: ${{ matrix.stack }}
-        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind plan
+        run: python3 workflows/scripts/common/ci-apply-role-arn.py --kind plan --stack-dns
       # The instances to plan (ci-components.py), listed WITHOUT the identity:
       # its `atmos describe` calls run with --process-functions=false and need
       # no AWS, so skipping the sign-in here saves STS calls. (ci-components.py
@@ -158,10 +161,10 @@ jobs:
       # (its planfile's JSON changes something) or failed. The step records the
       # result for the issues job and fails only if a plan failed.
       # The six ATMOS_* keys sign this step in through Atmos auth (the `github`
-      # profile's `ci` identity, on this step only). The derive step plans a
-      # whole stack, so it has no COMPONENT and dns_arn is empty: a DNS consumer's
-      # dns-primary sign-in fails, and the per-job ATMOS_AUTH_REALM keeps that
-      # a failed plan instead of a stale section (docs/OPERATIONS.md, CI auth).
+      # profile's `ci` identity, on this step only). ATMOS_CI_DNS_ROLE_ARN is the
+      # stack's dns-plan role (--stack-dns), which a DNS consumer's dns-primary
+      # identity assumes; the per-job ATMOS_AUTH_REALM makes a failed sign-in a
+      # failed plan instead of a stale section (docs/OPERATIONS.md, CI auth).
       - name: Plan (detailed exit code)
         shell: bash
         env:
