@@ -4,7 +4,9 @@
 Offline: each source pins an exact cloudposse-terraform-components tag via ?ref={{ .Version }}
 into one components/terraform/<name> (or a statement catalog into stacks/catalog/<name>/catalog);
 a Cloud Posse mixins source (mixins.git//src/mixins, named <component>-mixins) adds the files it
-names to its component's target and no other, and no two sources of a target write one file;
+names to its component's target and no other, as does a component's own mixin (aws-<x>.git//mixins,
+named <component>-<word>-mixin, the same repository and tag as the component's source), and no two
+sources of a target write one file;
 vendor.lock.yaml holds a receipt per source and no other;
 each receipt file (a regular file at a relative path inside the target) is on disk with its
 sha256; nothing else is in the target (no extra file, symlink or empty directory) but
@@ -45,6 +47,10 @@ SOURCE = re.compile(r"^github\.com/cloudposse-terraform-components/aws-[a-z0-9-]
 MIXIN_SOURCE = re.compile(r"^github\.com/cloudposse-terraform-components/mixins\.git//src/mixins"
                           r"\?ref=\{\{ ?\.Version ?\}\}$")
 MIXIN_SUFFIX = "-mixins"
+# A component repository's own mixins/ directory (aws-dns-delegated//mixins/providers-dns-primary.tf,
+# Cloud Posse's account-map-less aws.primary), vendored the same way into that component's target.
+COMPONENT_MIXIN_SOURCE = re.compile(r"^(github\.com/cloudposse-terraform-components/aws-[a-z0-9-]+\.git)//mixins"
+                                    r"\?ref=\{\{ ?\.Version ?\}\}$")
 # A component's src into components/terraform/<name>, or a Cloud Posse statement catalog that a
 # stack !includes (aws-scp's catalog/) into stacks/catalog/<name>/catalog: atmos.yaml stacks
 # included_paths is orgs/** only, so its files are never read as stack manifests.
@@ -196,7 +202,7 @@ def check_manifest(manifest):
         if not VERSION.match(str(src.get("version", ""))):
             errs.append(f"{name}: version {src.get('version')!r} is not an exact release tag vX.Y.Z")
         tgt = src.get("targets") or []
-        if is_mixin(src):
+        if is_mixin(src) or COMPONENT_MIXIN_SOURCE.match(str(src.get("source", ""))):
             mixins.append((name, src, tgt))
             continue
         if not SOURCE.match(str(src.get("source", ""))):
@@ -206,9 +212,19 @@ def check_manifest(manifest):
             errs.append(f"{name}: want one target components/terraform/<name> or stacks/catalog/<name>/catalog"
                         f" no other source uses, got {tgt}")
         targets.update({t: name for t in tgt})
+    by_name = {s.get("component"): s for s in sources(manifest)}
     for name, src, tgt in mixins:
         owner = targets.get(tgt[0]) if len(tgt) == 1 else None
-        if owner is None or not str(tgt[0]).startswith("components/terraform/") or name != owner + MIXIN_SUFFIX:
+        own = COMPONENT_MIXIN_SOURCE.match(str(src.get("source", "")))
+        if own:
+            parent = by_name.get(owner) or {}
+            same = (str(parent.get("source", "")).startswith(own.group(1) + "//")
+                    and parent.get("version") == src.get("version"))
+            if (owner is None or not str(tgt[0]).startswith("components/terraform/") or not same
+                    or not re.fullmatch(re.escape(owner) + r"-[a-z0-9]+-mixin", name)):
+                errs.append(f"{name}: a component's own mixins source targets one components/terraform/<c> whose"
+                            f" source is the same repository and version, and is named <c>-<word>-mixin, got {tgt}")
+        elif owner is None or not str(tgt[0]).startswith("components/terraform/") or name != owner + MIXIN_SUFFIX:
             errs.append(f"{name}: a mixins source targets one components/terraform/<c> another source vendors"
                         f" and is named <c>{MIXIN_SUFFIX}, got {tgt}")
         paths = src.get("included_paths") or []

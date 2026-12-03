@@ -826,6 +826,22 @@ artifacts:
       - '**/*.md'
     excluded_paths:
       - '**/providers.tf'
+  cde7e2fe8485f4cb187feb2c0b8d55c19c7ef0962525145da7b9886376d17ab3:
+    name: aws-dns-delegated-dns-mixin
+    kind: remote
+    target: components/terraform/aws-dns-delegated
+    source:
+      declared: github.com/cloudposse-terraform-components/aws-dns-delegated.git//mixins
+      resolved: github.com/cloudposse-terraform-components/aws-dns-delegated.git//mixins
+      digest: sha256:b71cbb9b4d0f9d8a6a72748a7a1278939bf45a485aaf2d308f76d58603c4d6b5
+    files:
+      - path: providers-dns-primary.tf
+        type: file
+        mode: 420
+        sha256: 849d356f1de289e2aaaa1e15d2b5d69c0e7ed1d51a7def38702ffa3041a64a95
+    order: 27
+    included_paths:
+      - providers-dns-primary.tf
   d296b8afc0f9fe4b680c855754a11e5420b48ed303b24bca369dc0bfe8c3c5c4:
     name: aws-scp
     kind: remote
@@ -1262,10 +1278,6 @@ artifacts:
         type: file
         mode: 420
         sha256: 9bbbf7a1c9e575533559f925974f45a81d84ffd6afa136082e1d7edc21b749b3
-      - path: providers-dns-primary.tf
-        type: file
-        mode: 420
-        sha256: 7ef92d19ce470325746ff20d4fc88c05e68cb11d2725af39097fa77438db074c
       - path: remote-state.tf
         type: file
         mode: 420
@@ -1284,3 +1296,4 @@ artifacts:
       - '**/*.md'
     excluded_paths:
       - '**/providers.tf'
+      - '**/providers-dns-primary.tf'

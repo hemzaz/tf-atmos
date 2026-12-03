@@ -670,6 +670,7 @@ class LogPolicyQuotaTest(unittest.TestCase):
 NET_ID = "111111111111"
 DEV_ID = "222222222222"
 ROLE = f"arn:aws:iam::{NET_ID}:role/fnx-ue1-network-dns-apply-dev"
+PROFILE = "dns-primary"
 
 
 def write_document(*names: str, effect: str = "Allow", operator: str = "ForAllValues:StringEquals", types=("NS", "DS")) -> str:
@@ -701,8 +702,10 @@ def signed_stacks():
     signer = lambda key, name: instance("dns", {"dnssec_enabled": True, "external_zones": {
         key: {"name": name, "dnssec_enabled": True, "enable_query_logging": True}}})
     delegated = instance("aws-dns-delegated", {**off, "zone_config": [{"subdomain": "dev", "zone_name": SVC}],
-                                               "account_map": {"iam_role_arn_templates": {"dns-delegation": ROLE}}})
-    delegated["settings"] = {"environment": {"account_id": DEV_ID}, "context": {"stage": "dev"}, "dns": {"stack": "net"}}
+                                               "dns_primary_profile_name": PROFILE})
+    delegated["settings"] = {"environment": {"account_id": DEV_ID}, "context": {"stage": "dev"},
+                             "dns": {"stack": "net", "profile": PROFILE}}
+    delegated["auth"] = {"identities": {PROFILE: {"required": True}}}
     return {
         "net": {"components": {"terraform": {
             "aws-dns-primary": instance("aws-dns-primary", {**off, "domain_names": [SVC]}),
@@ -839,19 +842,63 @@ class VendoredSigningTest(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("net: aws-iam-role/rogue: a DNS role must be the instance aws-iam-role/dns-<plan|apply>-<stage>", errors[0])
 
-    def test_template_role_must_be_the_stages_apply_role(self):
-        """#572 re-review: a non-DNS role behind the template escaped every role check."""
+    def test_aws_primary_signs_in_as_the_required_dns_profile(self):
+        """E4f5a: no template; aws.primary's profile is settings.dns.profile, required, so CI's chain reaches it."""
+        delegated = lambda stacks: stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]
+        cases = {
+            "other profile": (lambda d: d["vars"].update(dns_primary_profile_name="core-dns/terraform"),
+                              "dns_primary_profile_name 'core-dns/terraform' is not settings.dns.profile 'dns-primary'"),
+            "unset (the mixin default)": (lambda d: d["vars"].pop("dns_primary_profile_name"),
+                                          "dns_primary_profile_name None is not settings.dns.profile 'dns-primary'"),
+            "not required": (lambda d: d["auth"]["identities"][PROFILE].update(required=False),
+                             "auth.identities.dns-primary.required is not true"),
+            "required as a string": (lambda d: d["auth"]["identities"][PROFILE].update(required="true"),
+                                     "auth.identities.dns-primary.required is not true"),
+            "required on another key": (lambda d: d.update(auth={"identities": {"ci": {"required": True}}}),
+                                        "auth.identities.dns-primary.required is not true"),
+            "no auth": (lambda d: d.pop("auth"), "auth.identities.dns-primary.required is not true"),
+            "profile renamed, key left": (lambda d: d["settings"]["dns"].update(profile="dns-x"),
+                                          "dns_primary_profile_name 'dns-primary' is not settings.dns.profile 'dns-x'"),
+            "no settings.dns.profile": (lambda d: d["settings"]["dns"].pop("profile"), "settings.dns.profile is None"),
+            "empty settings.dns.profile": (lambda d: d["settings"]["dns"].update(profile=""), "settings.dns.profile is ''"),
+        }
+        for case, (mutate, named) in cases.items():
+            with self.subTest(case):
+                stacks = signed_stacks()
+                mutate(delegated(stacks))
+                errors = self.errors(stacks)
+                self.assertTrue(errors and all(e.startswith("dev: aws-dns-delegated: ") for e in errors), errors)
+                self.assertTrue(any(named in e for e in errors), errors)
+        # A leftover template is inert (the mixin reads no account_map role): the profile still decides.
         stacks = signed_stacks()
-        net = stacks["net"]["components"]["terraform"]
-        net["aws-iam-role/foo"] = foo = copy.deepcopy(net["aws-iam-role/dns-apply-dev"])
-        foo["vars"].update(name="foo", assume_role_conditions=[], policy_documents=[json.dumps(
-            {"Statement": [{"Effect": "Allow", "Action": check_domains.WRITE_ACTION, "Resource": "*"}]})])
-        templates = stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["vars"]["account_map"]["iam_role_arn_templates"]
-        templates["dns-delegation"] = ROLE.replace("dns-apply-dev", "foo")
+        delegated(stacks)["vars"]["account_map"] = {"iam_role_arn_templates": {"dns-delegation": ROLE.replace("dev", "prod")}}
+        self.assertEqual(self.errors(stacks), [])
+
+    def test_a_profile_var_is_settings_dns_profile_even_when_disabled(self):
+        stacks = signed_stacks()
+        delegated = stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]
+        delegated["metadata"]["enabled"] = False
+        del stacks["dev"]["components"]["terraform"]["network/main"]
+        delegated["auth"] = {}
+        self.assertEqual(self.errors(stacks), [])  # disabled: required is not demanded yet
+        delegated["vars"]["dns_primary_profile_name"] = "core-dns/terraform"
+        self.assertEqual(self.errors(stacks), [
+            "dev: aws-dns-delegated: dns_primary_profile_name 'core-dns/terraform' is not settings.dns.profile 'dns-primary': "
+            "the second provider must sign in as the DNS identity CI chains into the derived dns_arn"])
+        stacks = signed_stacks()
+        main = stacks["dev"]["components"]["terraform"]["network/main"]
+        main["settings"] = copy.deepcopy(stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["settings"])
+        main["vars"]["dns_account_profile_name"] = "other"
         errors = self.errors(stacks)
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn(f"'{ROLE.replace('dns-apply-dev', 'foo')}' is not the ARN of aws-iam-role/dns-apply-dev in settings.dns.stack 'net'",
-                      errors[0])
+        self.assertIn("dev: network/main: dns_account_profile_name 'other' is not settings.dns.profile", errors[0])
+        main["vars"]["dns_account_profile_name"] = PROFILE
+        self.assertEqual(self.errors(stacks), [])
+        # An abstract only carries defaults: its instances are checked.
+        abstract = copy.deepcopy(main)
+        abstract["metadata"]["type"], abstract["vars"]["dns_account_profile_name"] = "abstract", "other"
+        stacks["dev"]["components"]["terraform"]["dns-defaults"] = abstract
+        self.assertEqual(self.errors(stacks), [])
 
     def test_apply_role_allows_only_reads_and_its_ns_ds_write(self):
         statement = lambda **s: json.dumps({"Statement": [{"Effect": "Allow", "Resource": "*", **s}]})
@@ -1064,19 +1111,20 @@ class VendoredSigningTest(unittest.TestCase):
                     stacks["dev2"]["components"]["terraform"]["aws-dns-delegated"]["metadata"]["enabled"] = False
                     delegated["settings"]["context"]["stage"] = "staging"
                 else:
-                    del delegated["settings"]["dns"]
+                    del delegated["settings"]["dns"]["stack"]
                 errors = self.errors(stacks)
                 # The derive's own reason (ci-apply-role-arn.py dns_role_arn), then what it costs.
                 self.assertIn("is missing or disabled: this stage's CI plans could not read the apex zone", errors[0])
                 if case in ("missing", "disabled"):
                     self.assertEqual(len(errors), 1, errors)
                     continue
-                # Another stage or no settings.dns.stack also loses the apply role behind the template.
+                # Another stage or no settings.dns.stack also loses aws.primary's apply role.
                 self.assertEqual(len(errors), 2, errors)
-                self.assertIn(f"is not the ARN of aws-iam-role/dns-apply-{'staging' if case == 'other stage' else 'dev'}", errors[1])
+                self.assertIn(f"aws-iam-role/dns-apply-{'staging' if case == 'other stage' else 'dev'} in settings.dns.stack", errors[1])
+                self.assertIn("has no apply role to sign in to", errors[1])
 
-    def test_template_is_the_derived_apply_arn(self):
-        """E4f3: aws.primary's role is the derive's apply dns_arn (ci-apply-role-arn.py), one name rule."""
+    def test_derived_arns_are_the_only_source(self):
+        """E4f3/E4f5a: aws.primary's roles are the derive's dns_arn (ci-apply-role-arn.py), one name rule, no template."""
         stacks = signed_stacks()
         delegated = stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]
         for kind in check_domains.ci_apply_role_arn.KINDS:
@@ -1088,9 +1136,8 @@ class VendoredSigningTest(unittest.TestCase):
         stacks = signed_stacks()
         stacks["net"]["components"]["terraform"]["aws-iam-role/dns-apply-dev"]["metadata"]["enabled"] = "false"
         self.assertEqual(self.errors(stacks), [
-            f"dev: aws-dns-delegated: account_map.iam_role_arn_templates.dns-delegation '{ROLE}' is not the ARN of "
-            "aws-iam-role/dns-apply-dev in settings.dns.stack 'net', deployable (which is missing or disabled): aws.primary "
-            "must assume this stage's apply role"])
+            "dev: aws-dns-delegated: aws-iam-role/dns-apply-dev in settings.dns.stack 'net' is missing or disabled: "
+            "aws.primary (aws-dns-delegated's dns_primary_profile_name) has no apply role to sign in to"])
 
     def house_consumer(self, **variables):
         """signed_stacks with dev's network/main a DNS consumer through variables (its aws.dns_account input)."""
@@ -1162,13 +1209,7 @@ class VendoredSigningTest(unittest.TestCase):
             self.assertEqual(check_domains.main(), 1)
         self.assertIn("external_zones.apex must set dnssec_enabled", out.getvalue())
 
-    def test_wrong_role_or_unallowed_name_fails(self):
-        stacks = signed_stacks()
-        templates = stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["vars"]["account_map"]["iam_role_arn_templates"]
-        templates["dns-delegation"] = ROLE.replace("apply-dev", "apply-prod")
-        errors = self.errors(stacks)
-        self.assertEqual(len(errors), 1, errors)
-        self.assertIn("is not the ARN of aws-iam-role/dns-apply-dev", errors[0])
+    def test_unallowed_name_fails(self):
         stacks = signed_stacks()
         stacks["dev"]["components"]["terraform"]["aws-dns-delegated"]["vars"]["zone_config"][0]["subdomain"] = "qa"
         stacks["dev"]["components"]["terraform"]["network/main"]["vars"]["external_zones"]["main"]["name"] = f"qa.{SVC}"
