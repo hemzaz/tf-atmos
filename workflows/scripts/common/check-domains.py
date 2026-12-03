@@ -45,9 +45,11 @@ account (settings.environment.account) and region, the ones the house components
 (a query-logging dns instance: one in us-east-1 for its own zones, one for its DNS-account
 zones; a logging waf with manage_log_resource_policy: one in its region, us-east-1 for
 CLOUDFRONT; an unset bool takes its Terraform default, true) stay within LOG_POLICY_LIMIT. A
-DNS-account policy counts in the account dns_account_assume_role_arn's id names (via
+DNS-account policy counts in settings.dns.stack's account (settings.environment.account) with
+dns_account_profile_name (the identity chains into a role there; a settings.dns.stack without one
+account fails), in the account dns_account_assume_role_arn's id names (via
 settings.account_map.full_account_map or settings.environment.account_id: an unknown id fails,
-an id several names share counts in each), or in the instance's own account with no role.
+an id several names share counts in each), or in the instance's own account with neither.
 Fixture stacks are never deployed and not counted. Two dns instances of one account whose
 query-logging policies (route53-query-logging-<suffix>: query_logging_name, else the first
 query-logged zone) would share a name fail too.
@@ -67,7 +69,9 @@ with a policy that lets it write the zone's NS records (route53:ChangeResourceRe
 Allow statements only), and its CI plans' aws-iam-role/dns-plan-<stage> there must be deployable. Every
 other DNS consumer (ci-apply-role-arn.py is_dns_consumer: a house dns with dns_account_assume_role_arn or
 dns_account_profile_name, or a component requiring the DNS identity) needs both kinds' roles derivable
-too, or the derive fails; a dns_account_assume_role_arn must be the derived apply ARN.
+too, or the derive fails. A deployable house dns must not set dns_account_assume_role_arn: ci-plan
+would assume the apply role, which trusts only *-ci-apply, so its plans fail; dns_account_profile_name
+(the DNS identity, the plan or apply role by job) is the path. A disabled instance may keep it.
 Every DNS role is checked on its own, consumer or not: a non-abstract aws-iam-role/dns-* instance, or a
 deployable aws-iam-role named *-dns-<plan|apply>-* in any case, must be aws-iam-role/dns-<kind>-<stage>
 whose role name ends with dns-<kind>-<stage>, with settings.dns.delegated_stage the stage of an
@@ -892,7 +896,8 @@ def profile_errors(module: str, instance: dict) -> list[str]:
     errors += [f"{key} {variables.get(key)!r} is not settings.dns.profile {profile!r}: the second provider must sign in "
                "as the DNS identity CI chains into the derived dns_arn" for key in wanted if variables.get(key) != profile]
     identity = ((instance.get("auth") or {}).get("identities") or {}).get(profile)
-    if module == DELEGATED and check_dependencies.is_deployable(instance) and (identity or {}).get("required") is not True:
+    required = flag_on((identity or {}).get("required"), f"auth.identities.{profile}.required")
+    if module == DELEGATED and check_dependencies.is_deployable(instance) and not required:
         errors.append(f"auth.identities.{profile}.required is not true: Atmos would not sign in as {profile}, so "
                       "aws.primary would find no profile (catalog/aws-dns-delegated/main.yaml)")
     return errors
@@ -911,12 +916,13 @@ def vendored_dns_errors(stacks: dict) -> list[str]:
             # Every other consumer (a house dns's aws.dns_account, a required DNS identity): both kinds must derive.
             if module != DELEGATED and ci_apply_role_arn.is_dns_consumer(module, instance):
                 for kind in ci_apply_role_arn.KINDS:
-                    label, _, derived, problem = stage_role(stacks, instance, kind)
+                    label, _, _, problem = stage_role(stacks, instance, kind)
                     errors += [f"{where}: {label} {problem}: the CI derive has no {kind} dns_arn for it"] if problem else []
-                    assumed = variables.get("dns_account_assume_role_arn")
-                    if kind == "apply" and derived and assumed and assumed != derived:
-                        errors.append(f"{where}: dns_account_assume_role_arn {assumed!r} is not the derived apply dns_arn "
-                                      f"{derived!r} of {label}: aws.dns_account must assume this stage's apply role")
+            # ci-plan cannot plan the ARN path (the apply role trusts only *-ci-apply); the DNS identity's profile can.
+            if module == "dns" and check_dependencies.is_deployable(instance) and variables.get("dns_account_assume_role_arn"):
+                errors.append(f"{where}: dns_account_assume_role_arn is set on an enabled dns: CI plans would assume the "
+                              "apply role, which trusts only *-ci-apply; set dns_account_profile_name to settings.dns.profile "
+                              "and auth.identities.<settings.dns.profile>.required instead")
             if not check_dependencies.is_deployable(instance) or module not in BYPASS_MODULES:
                 continue
             if flag_on(variables.get("account_map_enabled", True)):
@@ -974,7 +980,7 @@ def log_policy_name_errors(stacks: dict) -> list[str]:
             suffix = query_log_suffix(variables)
             if suffix is None:
                 continue
-            for (account, _) in log_policies(stack_name, name, instance, accounts)[0]:
+            for (account, _) in log_policies(stack_name, name, instance, accounts, stacks)[0]:
                 held.setdefault((account, suffix), set()).add(f"{stack_name} {name}")
     return [
         f"account {account}: route53-query-logging-{suffix} (policy and key alias) is created by {', '.join(sorted(owners))}: "
@@ -1029,12 +1035,20 @@ def dns_accounts(role: str, account: str, accounts: dict) -> tuple[list[str], li
     ]
 
 
+def stack_account(stacks: dict, stack) -> Optional[str]:
+    """The one account (settings.environment.account) a stack's instances deploy to, or None."""
+    terraform = (((stacks.get(stack) or {}).get("components") or {}).get("terraform") or {}) if isinstance(stack, str) else {}
+    found = {((i.get("settings") or {}).get("environment") or {}).get("account") for i in terraform.values() if isinstance(i, dict)}
+    found.discard(None)
+    return str(next(iter(found))) if len(found) == 1 else None
+
+
 def log_policies(
-    stack_name: str, name: str, instance: dict, accounts: dict
+    stack_name: str, name: str, instance: dict, accounts: dict, stacks: Optional[dict] = None
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """((account, region) of each account-scoped CloudWatch Logs resource policy an instance creates, problems).
 
-    accounts is account_names(stacks).
+    accounts is account_names(stacks); stacks finds settings.dns.stack's account for dns_account_profile_name.
     """
     module, variables = check_dependencies.module_name(name, instance), instance.get("vars") or {}
     account = str(((instance.get("settings") or {}).get("environment") or {}).get("account") or stack_name)
@@ -1058,7 +1072,17 @@ def log_policies(
     found = [(account, QUERY_LOG_REGION)] if False in places else []
     if True not in places:
         return found, []
-    remote, problems = dns_accounts(str(variables.get("dns_account_assume_role_arn") or ""), account, accounts)
+    role = str(variables.get("dns_account_assume_role_arn") or "")
+    if not role and variables.get("dns_account_profile_name"):
+        # The profile is the DNS identity, which CI chains into a role in settings.dns.stack's (network) account.
+        dns_stack = ((instance.get("settings") or {}).get("dns") or {}).get("stack")
+        remote = stack_account(stacks or {}, dns_stack)
+        if not remote:
+            return found, [f"dns_account_profile_name is set but settings.dns.stack {dns_stack!r} has no single "
+                           "settings.environment.account, so its DNS-account CloudWatch Logs resource policy "
+                           "cannot be counted against an account"]
+        return found + [(remote, QUERY_LOG_REGION)], []
+    remote, problems = dns_accounts(role, account, accounts)
     # The DNS-account policy is its own resource even when that account is this one, so both count.
     return found + [(other, QUERY_LOG_REGION) for other in remote], problems
 
@@ -1072,7 +1096,7 @@ def log_policy_errors(stacks: dict) -> list[str]:
             stage = ((instance.get("settings") or {}).get("context") or {}).get("stage")
             if not check_dependencies.is_deployable(instance) or stage == check_dependencies.fixtures.FIXTURE_STAGE:
                 continue
-            places, problems = log_policies(stack_name, name, instance, accounts)
+            places, problems = log_policies(stack_name, name, instance, accounts, stacks)
             errors += [f"{stack_name}: {name}: {problem}" for problem in problems]
             for place in places:
                 held.setdefault(place, []).append(f"{stack_name} {name}")

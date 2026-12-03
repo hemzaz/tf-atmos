@@ -630,6 +630,23 @@ class LogPolicyQuotaTest(unittest.TestCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("names account id 999999999999, which no stack", errors[0])
 
+    def test_dns_account_profile_counts_in_the_dns_stacks_account(self):
+        """E4f5c: the profile chains into a role in settings.dns.stack, so its policy is in that stack's account."""
+        remote = self.logged("dev", multi_account_dns_delegation=True, dns_account_profile_name="dns-primary")
+        remote["settings"]["dns"] = {"stack": "net"}
+        stacks = self.stacks(10, account="network")
+        stacks["net"] = stacks.pop("s1")
+        stacks["s2"] = {"components": {"terraform": {"d": remote}}}
+        self.assertEqual(check_domains.log_policies("s2", "d", remote, {}, stacks), ([("network", "us-east-1")], []))
+        errors = check_domains.log_policy_errors(stacks)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("account network region us-east-1: 11", errors[0])
+        # No such settings.dns.stack: nothing to count against, so it fails closed.
+        remote["settings"]["dns"] = {"stack": "missing"}
+        errors = check_domains.log_policy_errors(stacks)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("s2: d: dns_account_profile_name is set but settings.dns.stack 'missing' has no single", errors[0])
+
     def test_dns_account_zones_without_a_role_count_in_the_own_account(self):
         moved = self.logged("dev", multi_account_dns_delegation=True)
         self.assertEqual(check_domains.log_policies("s1", "n", moved, {}), ([("dev", "us-east-1")], []))
@@ -852,8 +869,8 @@ class VendoredSigningTest(unittest.TestCase):
                                           "dns_primary_profile_name None is not settings.dns.profile 'dns-primary'"),
             "not required": (lambda d: d["auth"]["identities"][PROFILE].update(required=False),
                              "auth.identities.dns-primary.required is not true"),
-            "required as a string": (lambda d: d["auth"]["identities"][PROFILE].update(required="true"),
-                                     "auth.identities.dns-primary.required is not true"),
+            "required as the string false": (lambda d: d["auth"]["identities"][PROFILE].update(required="false"),
+                                             "auth.identities.dns-primary.required is not true"),
             "required on another key": (lambda d: d.update(auth={"identities": {"ci": {"required": True}}}),
                                         "auth.identities.dns-primary.required is not true"),
             "no auth": (lambda d: d.pop("auth"), "auth.identities.dns-primary.required is not true"),
@@ -869,6 +886,10 @@ class VendoredSigningTest(unittest.TestCase):
                 errors = self.errors(stacks)
                 self.assertTrue(errors and all(e.startswith("dev: aws-dns-delegated: ") for e in errors), errors)
                 self.assertTrue(any(named in e for e in errors), errors)
+        # The string "true" reads as true, as ci_apply_role_arn.flag reads every other boolean.
+        stacks = signed_stacks()
+        delegated(stacks)["auth"]["identities"][PROFILE]["required"] = "true"
+        self.assertEqual(self.errors(stacks), [])
         # A leftover template is inert (the mixin reads no account_map role): the profile still decides.
         stacks = signed_stacks()
         delegated(stacks)["vars"]["account_map"] = {"iam_role_arn_templates": {"dns-delegation": ROLE.replace("dev", "prod")}}
@@ -1148,8 +1169,8 @@ class VendoredSigningTest(unittest.TestCase):
         return stacks, main
 
     def test_house_dns_consumer_needs_both_roles(self):
-        """A house dns whose aws.dns_account assumes a role or uses a profile (E4f5b) is a consumer: both kinds derive."""
-        for case, variables in (("role", {"dns_account_assume_role_arn": ROLE}), ("profile", {"dns_account_profile_name": "dns-primary"})):
+        """A house dns whose aws.dns_account uses a profile (E4f5b) is a consumer: both kinds derive."""
+        for case, variables in (("profile", {"dns_account_profile_name": "dns-primary"}),):
             with self.subTest(case):
                 stacks, main = self.house_consumer(**variables)
                 self.assertEqual(self.errors(stacks), [])
@@ -1160,13 +1181,17 @@ class VendoredSigningTest(unittest.TestCase):
                 main["metadata"]["enabled"] = False
                 self.assertEqual([e for e in self.errors(stacks) if "network/main" in e], [])
 
-    def test_house_dns_role_must_be_the_derived_apply_arn(self):
-        for wrong in (ROLE.replace("apply", "plan"), ROLE.replace("dev", "prod")):
-            with self.subTest(wrong):
-                stacks, _ = self.house_consumer(dns_account_assume_role_arn=wrong)
+    def test_enabled_house_dns_must_not_assume_a_role(self):
+        """E4f5c: ci-plan cannot plan the ARN path (the apply role trusts only *-ci-apply), even the derived ARN."""
+        for arn in (ROLE, ROLE.replace("apply", "plan"), ROLE.replace("dev", "prod")):
+            with self.subTest(arn):
+                stacks, main = self.house_consumer(dns_account_assume_role_arn=arn)
                 self.assertEqual(self.errors(stacks), [
-                    f"dev: network/main: dns_account_assume_role_arn '{wrong}' is not the derived apply dns_arn '{ROLE}' of "
-                    "aws-iam-role/dns-apply-dev in settings.dns.stack 'net': aws.dns_account must assume this stage's apply role"])
+                    "dev: network/main: dns_account_assume_role_arn is set on an enabled dns: CI plans would assume the "
+                    "apply role, which trusts only *-ci-apply; set dns_account_profile_name to settings.dns.profile and "
+                    "auth.identities.<settings.dns.profile>.required instead"])
+                main["metadata"]["enabled"] = "false"  # a disabled instance may keep it
+                self.assertEqual([e for e in self.errors(stacks) if "network/main" in e], [])
 
     def test_a_required_dns_identity_makes_a_consumer(self):
         """D3: any component carrying auth.identities.<settings.dns.profile, else dns-primary>.required."""
