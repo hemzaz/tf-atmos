@@ -72,7 +72,7 @@ def flag(auth, kind, name, key):
 
 def component(auth=AUTH, module=None, variables=None, profile=None, **metadata):
     return {"metadata": metadata, "atmos_stack_file": "orgs/fnx/dev/us-east-1", "auth": auth, "component": module,
-            "vars": variables or {}, "settings": {"dns": {"profile": profile} if profile else {}}}
+            "vars": variables or {}, "settings": {"dns": {"profile": profile} if profile else {}, "context": {"tenant": "fnx"}}}
 
 
 def stacks(**components):
@@ -192,7 +192,7 @@ class AuthDefaultsTest(unittest.TestCase):
                 paths[-1].write_text(json.dumps(content))
             out = io.StringIO()
             with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(document))), contextlib.redirect_stdout(out), \
-                    mock.patch.object(auth_defaults, "describe_profiles", lambda _: ROLES):
+                    mock.patch.object(auth_defaults, "describe_profiles", lambda _: (ROLES, [])):
                 code = auth_defaults.main(
                     ["--config", str(paths[0]), "--profile-config", str(paths[1]), "--profile-config-unset",
                      str(paths[2]), "--role-arn", ROLE_ARN, "--dns-role-arn", DNS_ROLE_ARN]
@@ -272,7 +272,7 @@ class AuthDefaultsTest(unittest.TestCase):
 
     def test_main_reads_the_expected_role_from_the_env_when_no_flag(self):
         env = {"ATMOS_CI_ROLE_ARN": ROLE_ARN, "ATMOS_CI_DNS_ROLE_ARN": DNS_ROLE_ARN}
-        with mock.patch.dict(os.environ, env), mock.patch.object(auth_defaults, "describe_profiles", lambda _: ROLES), mock.patch.object(
+        with mock.patch.dict(os.environ, env), mock.patch.object(auth_defaults, "describe_profiles", lambda _: (ROLES, [])), mock.patch.object(
             sys, "stdin", io.StringIO(json.dumps(region_stacks("us-east-1")))
         ), contextlib.redirect_stdout(io.StringIO()) as out, tempfile.TemporaryDirectory() as tmp:
             paths = []
@@ -387,15 +387,51 @@ class DnsIdentityTest(unittest.TestCase):
 
     def test_role_profiles_define_the_dns_identity_by_account_name_only_where_d1_says(self):
         self.assertEqual(auth_defaults.check_role_profiles(CONFIG, ROLES, "dns-primary"), [])
-        literal_id = {**SSO_DNS, "principal": {"account": {"name": "fnx-network", "id": "123456789012"}}}
+        literal_id = {**SSO_DNS, "principal": {"name": "AdministratorAccess", "account": {"name": "fnx-network", "id": "1"}}}
+        other_account = {**SSO_DNS, "principal": {"name": "AdministratorAccess", "account": {"name": "fnx-dev"}}}
+        other_set = {**SSO_DNS, "principal": {"name": "ReadOnlyAccess", "account": {"name": "fnx-network"}}}
+        pinned = "principal.name one of AdministratorAccess, principal.account.name fnx-network and no account id"
         for role, identity, why in (("managers", None, "dns-primary must be kind aws/permission-set"),  # None: undefined
-                                    ("devops", literal_id, "and no account id"), ("managers", {**SSO_DNS, "required": True},
-                                    auth_defaults.REQUIRED_FIX), ("developers", SSO_DNS, "but only managers, devops")):
+                                    ("devops", literal_id, pinned), ("devops", other_account, pinned), ("managers", other_set, pinned),
+                                    ("managers", {**SSO_DNS, "required": True}, auth_defaults.REQUIRED_FIX),
+                                    ("developers", SSO_DNS, "but only managers, devops")):
             with self.subTest(role=role, identity=identity):
                 roles = copy.deepcopy(ROLES)
                 roles[role]["auth"]["identities"]["dns-primary"] = identity
                 error = self.one(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary"))
-                self.assertTrue(error.startswith(f"profiles/{role}/atmos.yaml: ") and why in error, error)
+                self.assertTrue(error.startswith(f"profiles/{role}: ") and why in error, error)
+
+
+    def test_an_empty_settings_dns_profile_fails(self):
+        document = stacks(**{"vpc/main": component(), "eks/main": component()})
+        for name in ("eks/main", "vpc/main"):
+            document["fnx-ue1-dev"]["components"]["terraform"][name]["settings"]["dns"]["profile"] = ""
+        names, tenants, errors = auth_defaults.profile_names(document)
+        self.assertEqual((names, tenants), ({"dns-primary"}, {"fnx"}))
+        self.assertEqual(errors, ["settings.dns.profile is empty in 2 instance(s), e.g. fnx-ue1-dev: eks/main: set it, or"
+                                  " remove it for dns-primary (stacks/orgs/fnx/_defaults.yaml)"])
+
+    def test_every_folder_with_a_yaml_file_is_a_profile_and_a_failed_describe_is_an_error(self):
+        """Atmos loads any YAML in profiles/<role>/, atmos.yaml or not (#578 review: profiles/zz/auth.yaml)."""
+        described = []
+
+        def describe(cmd, env):
+            described.append(env["ATMOS_PROFILE"])
+            if env["ATMOS_PROFILE"] == "broken":
+                raise auth_defaults.subprocess.CalledProcessError(1, cmd)
+            return json.dumps({"auth": {"identities": {"x": {"required": True}}}})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in ("github/atmos.yaml", "managers/atmos.yaml", "zz/auth.yaml", "nested/sub/x.yml",
+                         "broken/atmos.yaml", "notes/README.md"):
+                pathlib.Path(tmp, path).parent.mkdir(parents=True, exist_ok=True)
+                pathlib.Path(tmp, path).write_text("auth: {}\n")
+            with mock.patch.object(auth_defaults.subprocess, "check_output", describe):
+                roles, errors = auth_defaults.describe_profiles(tmp)
+        self.assertEqual(described, ["broken", "managers", "nested", "zz"])  # never github (lint's own), never notes/
+        self.assertEqual(sorted(roles), ["managers", "nested", "zz"])
+        self.assertEqual(errors, ["profiles/broken: atmos describe config failed (ATMOS_PROFILE=broken)"])
+        self.assertIn("profiles/zz: auth.identities.x.required: true", " ".join(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary")))
 
 
 if __name__ == "__main__":

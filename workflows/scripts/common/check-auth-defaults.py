@@ -37,8 +37,9 @@ ERROR, each naming the file, the key and the fix:
     (the raw profile text would need a YAML parser here).
     Its identity P (E4f0 D1) must be `aws/assume-role` chained `via.identity` from a provider identity
     (ci), its role from `!env ATMOS_CI_DNS_ROLE_ARN` the same way; no other identity may chain.
-  - another role profile (--profiles-dir) with a `required`; managers or devops (DNS_ROLES) without P
-    as an `aws/permission-set` naming its account by name, never id; any other role defining P.
+  - another role profile (any --profiles-dir folder with a YAML file) with a `required`; managers or devops
+    (DNS_ROLES) without P as an `aws/permission-set` of DNS_PERMISSION_SETS in <tenant>-network, by account name,
+    never id; any other role defining P; a profile Atmos cannot describe. An empty settings.dns.profile fails.
 A stack-level finding is reported once per stack. Every component type is walked; abstract
 instances are skipped. Exits 1 on any ERROR.
 """
@@ -63,6 +64,9 @@ FIX = "move it to profiles/<role>/atmos.yaml and select the role with ATMOS_PROF
 REQUIRED_FIX = "required is allowed only as auth.identities.<settings.dns.profile>.required on a DNS consumer (E4f0 D4)"
 # The role profiles whose group holds AdministratorAccess in <tenant>-network (catalog/aws-identity-center): E4f0 D1.
 DNS_ROLES = ("managers", "devops")
+# What their dns-primary may name: the permission sets allowed, and the account, <tenant>-<this account map key>.
+DNS_PERMISSION_SETS = ("AdministratorAccess",)
+NETWORK_ACCOUNT_KEY = "network"
 
 
 def on(value) -> bool:  # a flag Atmos acts on, read as the derive reads it; an unreadable one fails closed
@@ -249,33 +253,59 @@ def check_profile(config: dict, profile_config: dict, unset_config: dict, role_a
     return errors
 
 
-def check_role_profiles(config: dict, roles: dict, profile: str) -> list[str]:
+def check_role_profiles(config: dict, roles: dict, profile: str, accounts: set = frozenset({"fnx-network"})) -> list[str]:
     """Each human role profile: no `required`; DNS_ROLES define P by account name, every other role not at all."""
     errors = []
     for role, role_config in sorted(roles.items()):
         base = ((config or {}).get("auth") or {}).get("identities") or {}
         added = {n: e or {} for n, e in (((role_config or {}).get("auth") or {}).get("identities") or {}).items() if n not in base}
-        where = f"profiles/{role}/atmos.yaml"
+        where = f"profiles/{role}"
         errors += [f"{where}: {key}: true: remove it; {REQUIRED_FIX}" for key in flagged({"identities": added}) if "required" in key]
         identity = added.get(profile.lower())
         account = ((identity or {}).get("principal") or {}).get("account") or {}
         if role not in DNS_ROLES and identity is not None:
             errors.append(f"{where}: defines auth.identities.{profile}, but only {', '.join(DNS_ROLES)} reach the network account (E4f0 D1)")
-        elif role in DNS_ROLES and ((identity or {}).get("kind") != "aws/permission-set" or not account.get("name")
-                                    or account.get("id")):
-            errors.append(f"{where}: auth.identities.{profile} must be kind aws/permission-set with"
-                          " principal.account.name and no account id (E4f0 D1)")
+        elif role in DNS_ROLES and ((identity or {}).get("kind") != "aws/permission-set" or account.get("id")
+                                    or account.get("name") not in accounts
+                                    or (identity.get("principal") or {}).get("name") not in DNS_PERMISSION_SETS):
+            errors.append(f"{where}: auth.identities.{profile} must be kind aws/permission-set, principal.name one of"
+                          f" {', '.join(DNS_PERMISSION_SETS)}, principal.account.name {' or '.join(sorted(accounts))}"
+                          " and no account id (E4f0 D1)")
     return errors
 
 
-def describe_profiles(profiles_dir: str) -> dict:
-    """`atmos describe config` under every role profile but the CI one (github, --profile-config): {role: config}."""
-    roles = {}
-    for path in sorted(pathlib.Path(profiles_dir).glob("*/atmos.yaml")):
-        if path.parent.name != "github":
-            env = {**os.environ, "ATMOS_PROFILE": path.parent.name}
-            roles[path.parent.name] = json.loads(subprocess.check_output(["atmos", "describe", "config", "--format", "json"], env=env))
-    return roles
+def describe_profiles(profiles_dir: str) -> tuple[dict, list[str]]:
+    """({role: config}, errors): `atmos describe config` under every role profile but the CI one (github, which lint
+    describes as --profile-config). A profile is any folder holding a YAML file: Atmos loads every one, atmos.yaml or not."""
+    roles, errors = {}, []
+    for folder in sorted(path for path in pathlib.Path(profiles_dir).iterdir() if path.is_dir()):
+        if folder.name == "github" or not any(folder.rglob("*.y*ml")):
+            continue
+        try:
+            output = subprocess.check_output(["atmos", "describe", "config", "--format", "json"],
+                                             env={**os.environ, "ATMOS_PROFILE": folder.name})
+            roles[folder.name] = json.loads(output)
+        except (subprocess.CalledProcessError, ValueError):
+            errors.append(f"profiles/{folder.name}: atmos describe config failed (ATMOS_PROFILE={folder.name})")
+    return roles, errors
+
+
+def profile_names(stacks: dict) -> tuple[set, set, list[str]]:
+    """(settings.dns.profile values, settings.context.tenant values, errors): one profile, never present but empty."""
+    names, tenants, errors, empty = set(), set(), [], []
+    for stack_name, stack in sorted((stacks or {}).items()):
+        for name, instance in sorted((((stack or {}).get("components") or {}).get("terraform") or {}).items()):
+            settings = (instance or {}).get("settings") or {}
+            if "profile" in (settings.get("dns") or {}) and not settings["dns"]["profile"]:
+                empty.append(f"{stack_name}: {name}")
+            names.add(dns_profile(instance))
+            tenants.add((settings.get("context") or {}).get("tenant"))
+    if empty:
+        errors.append(f"settings.dns.profile is empty in {len(empty)} instance(s), e.g. {empty[0]}: set it, or remove it for"
+                      " dns-primary (stacks/orgs/fnx/_defaults.yaml)")
+    if len(names) > 1:
+        errors.append(f"settings.dns.profile is {sorted(names)}: set one value (stacks/orgs/fnx/_defaults.yaml)")
+    return names, tenants - {None}, errors
 
 
 def main(argv=None) -> int:
@@ -312,12 +342,13 @@ def main(argv=None) -> int:
         return 1
     defaults, in_config = check_config(config)
     defaults += check_stacks(stacks, in_config)
-    names = {dns_profile(i) for s in stacks.values() for i in (((s or {}).get("components") or {}).get("terraform") or {}).values()}
+    names, tenants, name_errors = profile_names(stacks)
+    defaults += name_errors
     dns = min(names or {ci_apply_role_arn.DNS_PROFILE})
-    defaults += [f"settings.dns.profile is {sorted(names)}: set one value (stacks/orgs/fnx/_defaults.yaml)"] if len(names) > 1 else []
     region = check_region(config, stacks)
     profile = check_profile(config, profile_config, unset_config, args.role_arn, args.dns_role_arn, dns)
-    profile += check_role_profiles(config, describe_profiles(args.profiles_dir), dns)
+    roles, profile_errors = describe_profiles(args.profiles_dir)
+    profile += profile_errors + check_role_profiles(config, roles, dns, {f"{t}-{NETWORK_ACCOUNT_KEY}" for t in tenants})
     errors = defaults + region + profile
     for error in errors:
         print(f"ERROR {error}")
