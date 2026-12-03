@@ -700,7 +700,8 @@ zone, so its domain must resolve, or validation times out after 45 minutes. The 
 Cloud Posse's layout: the apex `fnx.example.com` is `fnx-ue1-network`'s `aws-dns-primary` zone
 (signed and query-logged by its `network/primary`), and each stage's `<stage>.fnx.example.com`
 (dev, staging, prod; `fnx-ue2-prod` serves prod's) is its `aws-dns-delegated` zone, which writes
-its NS record into the apex itself through `aws-iam-role/dns-delegation`; the stage's
+its NS record into the apex itself through its stage's `aws-iam-role/dns-apply-<stage>` (CI plans
+read through `dns-plan-<stage>`); the stage's
 `network/main` signs and query-logs it and writes its DS record there. So deploy
 `fnx-ue1-network` (layers `iam`, `dns-zones`, `dns`) before the stages, and the one owner step is
 the apex at the registrar: NS to `aws-dns-primary`'s `zones` name servers
