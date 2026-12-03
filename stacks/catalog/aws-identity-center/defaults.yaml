@@ -119,6 +119,8 @@ components:
         # DNSRecordAdministratorAccess in the network account: the set their
         # profiles' dns-primary identity signs in with (owner, E4f4c), so a
         # human's DNS consumer plan or apply gets Route 53 records, not admin.
+        # dns_account zones (hosting zones in the network account) are outside
+        # dns-primary's scope (DNSRecordAdministratorAccess / dns-apply: records only).
         account_assignments:
           '{{ .settings.context.tenant }}-root':
             groups:

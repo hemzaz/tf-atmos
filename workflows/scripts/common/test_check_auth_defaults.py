@@ -425,13 +425,15 @@ class DnsIdentityTest(unittest.TestCase):
                 want = "['acme', 'fnx']" if tenant else "[]"
                 self.assertEqual(errors, [f"settings.context.tenant is {want}: the stacks must share exactly one tenant"])
 
-    def test_every_project_profile_atmos_lists_is_described_but_github_and_user_ones(self):
-        """`atmos profile list` finds profiles/<role> (any YAML file in it, #578 review: profiles/zz/auth.yaml) and
-        .atmos/profiles/<role> (project-hidden); a failed describe or list is an error, not a traceback."""
+    def test_every_repo_profile_atmos_lists_is_described_but_github_and_xdg_ones(self):
+        """`atmos profile list` finds profiles/<role> (any YAML file in it, #578 review: profiles/zz/auth.yaml),
+        .atmos/profiles/<role> (project-hidden) and profiles.base_path (configurable, the highest precedence, #579
+        review: p2/managers shadows profiles/managers); only xdg is skipped. A failed describe or list is an error."""
         described = []
         listed = [{"Name": n, "Path": f"/r/{d}/{n}", "LocationType": t} for n, d, t in (
             ("github", "profiles", "project"), ("managers", "profiles", "project"), ("zz", "profiles", "project"),
-            ("dotted", ".atmos/profiles", "project-hidden"), ("broken", "profiles", "project"), ("mine", "u", "user"))]
+            ("dotted", ".atmos/profiles", "project-hidden"), ("broken", "profiles", "project"), ("mine", "u", "xdg"),
+            ("managers", "p2", "configurable"), ("extra", "p2", "configurable"), ("zz", "u", "xdg"))]
 
         def atmos(cmd, env=None):
             if cmd[1] == "profile":
@@ -441,12 +443,15 @@ class DnsIdentityTest(unittest.TestCase):
                 raise auth_defaults.subprocess.CalledProcessError(1, cmd)
             return json.dumps({"auth": {"identities": {"x": {"required": True}}}})
 
-        with mock.patch.object(auth_defaults.subprocess, "check_output", atmos), \
+        with mock.patch.object(auth_defaults.subprocess, "check_output", atmos), contextlib.redirect_stdout(io.StringIO()) as out, \
                 mock.patch.object(auth_defaults.os.path, "relpath", lambda path: path[3:]):
             roles, paths, errors = auth_defaults.describe_profiles()
-        self.assertEqual(described, ["broken", "dotted", "managers", "zz"])  # never github (lint's own), never a user one
-        self.assertEqual(sorted(roles), ["dotted", "managers", "zz"])
+        # Once per name (what Atmos loads for it); never github (lint's own), never an xdg one.
+        self.assertEqual(described, ["broken", "dotted", "extra", "managers", "zz"])
+        self.assertEqual(sorted(roles), ["dotted", "extra", "managers", "zz"])
+        self.assertEqual(paths["managers"], "profiles/managers + p2/managers")  # the shadowing copy is named too
         self.assertEqual(errors, ["profiles/broken: atmos describe config failed (ATMOS_PROFILE=broken)"])
+        self.assertEqual(out.getvalue(), "NOTE /r/u/zz: a user profile also named 'zz'; CI has none, so CI may differ\n")
         found = " ".join(auth_defaults.check_role_profiles(CONFIG, roles, "dns-primary", paths=paths))
         self.assertIn(".atmos/profiles/dotted: auth.identities.x.required: true", found)
         self.assertIn("profiles/zz: auth.identities.x.required: true", found)
