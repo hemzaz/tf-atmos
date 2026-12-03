@@ -30,10 +30,10 @@
 #   external_zones:
 #     main: {name: <domain_name>, dnssec_enabled: true, enable_query_logging: true, parent_zone: apex}
 #     apex: {name: <apex>, dns_account: true}
-# with dns_account_assume_role_arn set to this stage's
-# aws-iam-role/dns-apply-<stage>, so the zone's DS
-# record lands in the apex beside its NS record; check-domains.py fails the
-# enable otherwise (the zone held twice, or unsigned).
+# with dns_account_profile_name: '{{ .settings.dns.profile }}' and
+# auth.identities.dns-primary.required: true, as here (components/terraform/dns
+# README), so the zone's DS record lands in the apex beside its NS record;
+# check-domains.py fails the enable otherwise (the zone held twice, or unsigned).
 # =============================================================================
 
 import:

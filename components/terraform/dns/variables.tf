@@ -57,6 +57,11 @@ variable "multi_account_dns_delegation" {
   type        = bool
   description = "Whether to create delegations across accounts (true if DNS managed in a separate account)"
   default     = false
+
+  validation {
+    condition     = !var.multi_account_dns_delegation || var.dns_account_profile_name != null || var.dns_account_assume_role_arn != null
+    error_message = "multi_account_dns_delegation needs dns_account_profile_name or dns_account_assume_role_arn; without either the DNS-account provider is this account, and the public zones would land here."
+  }
 }
 
 variable "zones" {
@@ -125,7 +130,7 @@ variable "external_zones" {
     enable_query_logging = optional(bool, false)
     parent_zone          = optional(string)
   }))
-  description = "Public zones another component creates (e.g. a vendored Cloud Posse aws-dns-delegated or aws-dns-primary zone, which have no DNSSEC or query logging), keyed like zones and found by zone_id or, failing that, by name lookup; dns_account looks it up through the aws.dns_account provider. records.<id>.zone_name may name one. dnssec_enabled signs it as dnssec_enabled signs this instance's own zones (needs that set too; its DS lands in ds_records, and parent_zone, a zones or external_zones key, gets a delegation_ds_<key> DS record; the owner writes the NS). enable_query_logging logs it to a log group this component creates, as zones.<key>.enable_query_logging. A zone takes one query logging config, so its owner must not log it as well."
+  description = "Public zones another component creates (e.g. a vendored Cloud Posse aws-dns-delegated or aws-dns-primary zone, which have no DNSSEC or query logging), keyed like zones and found by zone_id or, failing that, by name lookup; dns_account looks it up through the DNS-account provider. records.<id>.zone_name may name one. dnssec_enabled signs it as dnssec_enabled signs this instance's own zones (needs that set too; its DS lands in ds_records, and parent_zone, a zones or external_zones key, gets a delegation_ds_<key> DS record; the owner writes the NS). enable_query_logging logs it to a log group this component creates, as zones.<key>.enable_query_logging. A zone takes one query logging config, so its owner must not log it as well."
   default     = {}
   nullable    = false
 
@@ -152,7 +157,7 @@ variable "external_zones" {
 
   validation {
     condition     = var.dns_account_assume_role_arn != null || var.dns_account_profile_name != null || alltrue([for z in values(var.external_zones) : z.dns_account == false])
-    error_message = "external_zones.<key>.dns_account needs dns_account_profile_name or dns_account_assume_role_arn; without either aws.dns_account is this account."
+    error_message = "external_zones.<key>.dns_account needs dns_account_profile_name or dns_account_assume_role_arn; without either the DNS-account provider is this account."
   }
 
   validation {

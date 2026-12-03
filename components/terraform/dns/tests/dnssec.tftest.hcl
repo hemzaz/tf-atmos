@@ -109,6 +109,7 @@ run "dns_account_zones_use_a_dns_account_key" {
 
   variables {
     multi_account_dns_delegation = true
+    dns_account_profile_name     = "dns-primary"
     zones                        = { main = { name = "fnx.example.com" } }
   }
 
