@@ -61,6 +61,12 @@ stacks:
 # after a first login, and a profile default naming a missing identity fails
 # every auth and terraform command, `atmos auth login` included: log in with
 # the `atmos login` custom command (below), which clears the profile.
+# One pinned exception (E4f0 D4/D5): a DNS consumer component (aws-dns-delegated,
+# a dns whose aws.dns_account reaches the network account) carries
+# `auth.identities.<settings.dns.profile>.required: true`, so Atmos signs in to
+# the `dns-primary` identity (profiles/github, managers, devops) as a secondary
+# for the second provider's `profile`. Never here, in a profile, on `ci` or on
+# another component; check-auth-defaults.py fails each.
 # House deviation: Cloud Posse keeps the provider and static identities in each
 # profile; here the provider is shared and every identity is provisioned.
 auth:

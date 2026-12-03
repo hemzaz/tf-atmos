@@ -51,7 +51,10 @@ cannot slip them out of these rules: each must keep its vars.name (the name its 
 and github_oidc_provider_enabled true. Every enabled aws-iam-role's resolved name
 (ci-apply-role-arn.py's role_name, the one copy of the rule) fits IAM's 64 characters: with use_fullname
 false the name is vars.name and must be at most 64; with true (the default) the null-label id must be, or
-the module truncates it and appends a hash (id_length_limit never reaches the role name).
+the module truncates it and appends a hash (id_length_limit never reaches the role name). The roles aws-scp
+protects with their policies (ci-plan, ci-apply, dns-plan-*, dns-apply-*) keep the policy named as the role: no
+policy_name and no id_length_limit under the id (it truncates the policy's name alone); ci-plan and ci-apply
+resolve to <settings.context.tenant>-*-<vars.name>, the pattern aws-scp protects.
 
 And every deployable aws-cloudtrail instance, in any stage (OQ-F, E5b4b), keeps
 its trail and the trail's KMS key: Cloud Posse's component always creates the
@@ -70,6 +73,7 @@ never sees them: this lint is the guard.
 
 Exits 1 on any unsafe value.
 """
+import fnmatch
 import importlib.util
 import json
 import pathlib
@@ -124,6 +128,10 @@ VIA_S3 = re.compile(r"s3\.[a-z]{2}(-[a-z]+)+-[0-9]+\.amazonaws\.com")
 # from it; the instance name, not vars.name, decides which rules apply).
 CI_INSTANCES = {"aws-iam-role/ci-plan": CI_PLAN_NAME, "aws-iam-role/ci-apply": "ci-apply",
                 "aws-iam-role/lambda-uploader": UPLOADER_NAME}
+# The CI and DNS roles aws-scp's DenyProtectedRoleTampering protects, with their policies, by name pattern
+# (stacks/catalog/aws-scp/defaults.yaml; the uploader is not one).
+SCP_CI_INSTANCES = ("aws-iam-role/ci-plan", "aws-iam-role/ci-apply")
+SCP_DNS_INSTANCE = re.compile(r"aws-iam-role/dns-(?:plan|apply)-.+")
 # The one copy of the null-label role name rule (ci-apply-role-arn.py; check-ci-state-roles.py uses it too).
 _spec = importlib.util.spec_from_file_location(
     "ci_apply_role_arn", pathlib.Path(__file__).with_name("ci-apply-role-arn.py"))
@@ -231,6 +239,10 @@ def check_ci_trust(stacks: dict) -> list[str]:
                 continue
             where = f"{stack_name}: {name} ({CI_ROLE_COMPONENT})"
             errors += role_name_errors(where, name, instance)
+            if name in CI_INSTANCES or SCP_DNS_INSTANCE.fullmatch(name):
+                errors += truncation_errors(where, instance)
+            if name in SCP_CI_INSTANCES:
+                errors += scp_pattern_errors(where, name, instance)
             # The CI instances are checked by their instance name, whatever their vars say (an
             # override of name or github_oidc_provider_enabled must not drop them out of the rules).
             if name not in CI_INSTANCES and ci_apply_role_arn.flag(variables.get("github_oidc_provider_enabled"), "vars.github_oidc_provider_enabled") is not True:
@@ -316,6 +328,39 @@ def role_name_errors(where: str, name: str, instance: dict) -> list[str]:
             + ("" if name in CI_INSTANCES else " or the instance's vars.name")]
 
 
+def truncation_errors(where: str, instance: dict) -> list[str]:
+    """An id_length_limit under the null-label id's length renames the role's policy alone.
+
+    cloudposse/iam-role 0.23.0 names the role through module.role_name (id_length_limit hard-coded 64) but its
+    policy module.this.id, which honours the instance's id_length_limit (the var, else the context's), so the
+    policy would fall outside the policy/ patterns aws-scp's DenyProtectedRoleTampering pairs with the role.
+    """
+    limit = ci_apply_role_arn.label(instance, "id_length_limit")
+    if limit is None:
+        return []
+    full_id = ci_apply_role_arn.role_name({**instance, "vars": {**(instance.get("vars") or {}), "use_fullname": True}})
+    try:
+        cap = int(str(limit))
+    except ValueError:
+        return [f"{where} sets id_length_limit {limit!r}, not a number; remove it"]
+    if cap == 0 or len(full_id) <= cap:
+        return []
+    return [f"{where} sets id_length_limit {cap}, under its id {full_id!r} ({len(full_id)} characters): the module "
+            "would truncate its policy's name but not the role's, so aws-scp's protected policy/ patterns would miss "
+            "it; remove the id_length_limit"]
+
+
+def scp_pattern_errors(where: str, name: str, instance: dict) -> list[str]:
+    """A CI role's resolved name must fit aws-scp's protected role/<tenant>-*-<vars.name> pattern."""
+    tenant = ((instance.get("settings") or {}).get("context") or {}).get("tenant")
+    pattern = f"{tenant}-*-{CI_INSTANCES[name]}"
+    role = ci_apply_role_arn.role_name(instance)
+    if tenant and fnmatch.fnmatchcase(role, pattern):
+        return []
+    return [f"{where} resolves the role name {role!r}, outside {pattern!r} (stacks/catalog/aws-scp/defaults.yaml "
+            "protects only that): drop the use_fullname, attributes or label overrides"]
+
+
 def ci_trust_errors(where: str, variables: dict, stage: Optional[str], instance: str = "",
                     network: Optional[str] = None, tenant: Optional[str] = None) -> list[str]:
     """One GitHub-trusted role's findings (instance: its instance name, which fixes its kind; network: the
@@ -343,6 +388,9 @@ def ci_trust_errors(where: str, variables: dict, stage: Optional[str], instance:
         errors.append(f"{where} sets permissions_boundary {variables['permissions_boundary']!r}: a CI role's "
                       f"permissions are the catalog's allow-list ({catalog}), which this lint verifies; a boundary "
                       "would make the effective permissions differ from it (and can cap the apply role); remove it")
+    if variables.get("policy_name"):
+        errors.append(f"{where} sets policy_name {variables['policy_name']!r}: a CI role's policy keeps the role's "
+                      "id (cloudposse/iam-role), the name aws-scp's DenyProtectedRoleTampering protects; remove it")
     if ci_apply_role_arn.flag(variables.get("instance_profile_enabled"), "vars.instance_profile_enabled") is True:
         errors.append(f"{where} sets instance_profile_enabled: true, which makes the role attachable to an EC2 "
                       f"instance; a CI role is assumed through GitHub OIDC only ({catalog}); remove it")
