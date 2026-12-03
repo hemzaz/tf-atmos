@@ -20,8 +20,8 @@
 # account public access block) shares the iam layer, before any volume or bucket exists;
 # bootstrap.yaml full, a first run, applies only the aws-github-oidc-provider and aws-iam-role
 # instances (the CI roles) and leaves aws-account-settings to this workflow's iam layer, its next step. The vendored aws-iam-role
-# (the network account's dns-delegation role that aws-dns-delegated's aws.primary provider
-# assumes) shares the iam layer too, as does the vendored aws-iam-service-linked-roles (the
+# (the network account's dns-plan-<stage> and dns-apply-<stage> roles that aws-dns-delegated's
+# aws.primary provider signs in to as the dns-primary identity) shares the iam layer too, as does the vendored aws-iam-service-linked-roles (the
 # Auto Scaling service-linked role kms/main's key policy names, so before the kms layer) and
 # the vendored aws-github-oidc-provider (the account's GitHub OIDC provider; the CI roles depend on
 # it, so Atmos applies it first within the step).
@@ -38,7 +38,7 @@
 # The vendored aws-dns-delegated zones (dev/staging/prod <stage>.<apex>) write their
 # delegation NS records into the apex zone that aws-dns-primary (fnx-ue1-network)
 # creates, which they find by a data lookup through aws.primary (the network
-# account's dns-delegation role, aws-iam-role, iam layer). That read is cross-stack
+# account's dns-<plan|apply>-<stage> role, aws-iam-role, iam layer). That read is cross-stack
 # and cross-account, so aws-dns-primary has its own dns-apex layer before the
 # dns-zones layer that holds aws-dns-delegated (check-deploy-layers.py
 # CROSS_STACK_AFTER enforces the order).
@@ -538,7 +538,7 @@ workflows:
         command: terraform deploy --from-plan --query '.metadata.component == "backend"'
 
   deploy-iam:
-    description: "Deploy the iam layer: IAM roles, the CI OIDC roles (aws-iam-role/ci-* read backend/main in their settings.tfstate.stack), the account settings, the vendored aws-iam-role (the network account's dns-delegation role), the vendored aws-iam-service-linked-roles and the vendored aws-github-oidc-provider"
+    description: "Deploy the iam layer: IAM roles, the CI OIDC roles (aws-iam-role/ci-* read backend/main in their settings.tfstate.stack), the account settings, the vendored aws-iam-role (the network account's DNS plan and apply roles), the vendored aws-iam-service-linked-roles and the vendored aws-github-oidc-provider"
     steps:
       - *fixtures-stages
       - *refuse-fixtures

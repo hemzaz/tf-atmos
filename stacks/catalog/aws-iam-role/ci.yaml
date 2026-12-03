@@ -15,7 +15,8 @@
 #   stack name plus -ci-plan / -ci-apply on a stage stack (a lane carries its
 #   name in settings.prefix). The state backend trusts them by those literal
 #   ARNs (stacks/orgs/fnx/root/*.yaml, owner OQ3 a), the SCP baseline and the
-#   dns-delegation roles by <tenant>-*-ci-apply. CI derives the ARNs from these
+#   network account's DNS roles by <tenant>-*-ci-plan (dns-plan-<stage>) and
+#   <tenant>-*-ci-apply (dns-apply-<stage>). CI derives the ARNs from these
 #   instances (workflows/scripts/common/ci-apply-role-arn.py), the one copy of
 #   the name rule; check-ci-state-roles.py holds the backend to it both ways.
 # - Trust: the account's GitHub OIDC provider (aws-github-oidc-provider, the

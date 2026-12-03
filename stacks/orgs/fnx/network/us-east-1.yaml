@@ -3,7 +3,7 @@
 # fnx-ue1-network - the network account's home-region stack
 # =============================================================================
 # The US apex zone (aws-dns-primary), the house dns signing it (network/primary)
-# and one DNS delegation role per stage (aws-iam-role/dns-delegation-<stage>),
+# and two DNS roles per stage (aws-iam-role/dns-plan-<stage>, dns-apply-<stage>),
 # from orgs/fnx/network/_defaults (catalog/aws-dns-primary/main), all disabled
 # while the apex and account IDs are placeholders; the Transit Gateway hub
 # later (QE6). Enabled: its stage defaults' aws-account-settings

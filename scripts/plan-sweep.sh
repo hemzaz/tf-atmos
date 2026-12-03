@@ -370,6 +370,13 @@ fi
 # validate the unissued key. Aliases are read one file at a time, from the
 # files as arguments rather than concatenated: several lack a final newline,
 # and cat would glue one file's closing brace onto the next file's provider line.
+#
+# Each block also unsets profile: the shared config is /dev/null above, so a
+# provider that names one (aws-dns-delegated's aws.primary, Cloud Posse's
+# providers-dns-primary mixin, signs in as the Atmos auth identity
+# settings.dns.profile) would stop at "failed to get shared config profile",
+# an error of this sweep's own making. Unset, it takes the pinned key like
+# every other provider and stops where they do.
 for d in "$MIRROR"/components/terraform/*/; do
   ls "$d"*.tf >/dev/null 2>&1 || continue
   grep -Eqs 'hashicorp/aws|^[[:space:]]*(resource|data|ephemeral)[[:space:]]+"aws_' "$d"*.tf || continue
@@ -388,7 +395,8 @@ for d in "$MIRROR"/components/terraform/*/; do
     for a in "" $aliases; do
       printf '%s\n' 'provider "aws" {'
       [ -n "$a" ] && printf '  alias                       = "%s"\n' "$a"
-      printf '%s\n' '  skip_credentials_validation = true' \
+      printf '%s\n' '  profile                     = null' \
+        '  skip_credentials_validation = true' \
         '  skip_requesting_account_id  = true' \
         '  skip_metadata_api_check     = true' '}'
     done
