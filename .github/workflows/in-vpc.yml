@@ -285,3 +285,7 @@ jobs:
           name: in-vpc-${{ inputs.stack }}--${{ inputs.label }}
           path: in-vpc-marker/
           retention-days: 1
+      # Defence in depth: the runner is single-use, but a reusable one must not keep the apply role's Atmos credentials.
+      - name: Delete the Atmos credentials
+        if: always()
+        run: rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/atmos"

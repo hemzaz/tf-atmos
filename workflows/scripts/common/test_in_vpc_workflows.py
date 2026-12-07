@@ -51,6 +51,15 @@ class InVpcWorkflowTest(unittest.TestCase):
         self.assertNotIn("ROLE_KIND", self.in_vpc)
         self.assertNotIn("TFSTATE_ACCESS", self.in_vpc)
 
+    def test_run_deletes_the_atmos_credentials_in_its_last_step_even_after_a_failure(self):
+        """Defence in depth for a future reusable runner: the apply role's credentials must not outlive the job."""
+        last = job(self.in_vpc, "run").split("\n      - ")[-1]
+        self.assertTrue(last.startswith("name: Delete the Atmos credentials\n"), last)
+        self.assertIn("        if: always()\n", last)
+        self.assertIn('rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/atmos"', last)
+        self.assertNotRegex(last, r"(?m)^\s*(env|continue-on-error):")
+        self.assertNotIn("secrets.", last)
+
     def test_plan_and_drift_never_lock_state_and_deploy_does_not_pass_lock_false(self):
         run = job(self.in_vpc, "run")
         deploy, plans = run.split("            plan|drift)\n", 1)

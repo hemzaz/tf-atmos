@@ -279,13 +279,15 @@ run "user_data_runs_one_checksummed_jit_runner_and_always_leaves" {
 
   assert {
     condition = alltrue([
-      strcontains(local.user_data, "trap terminate EXIT"),
-      strcontains(local.user_data, "trap 'shutdown -h now' EXIT"),
+      strcontains(local.user_data, "\ntrap terminate EXIT\n"),
+      strcontains(local.user_data, "\ntrap 'shutdown -h now' EXIT\n"),
       strcontains(local.user_data, "actions-runner-linux-x64-2.337.0.tar.gz"),
       strcontains(local.user_data, "sha256sum -c"),
       strcontains(local.user_data, "JIT_PARAMETER=\"/github/runners/github-runners/jit/$${INSTANCE_ID}\""),
       strcontains(local.user_data, "aws ssm delete-parameter"),
       strcontains(local.user_data, "./run.sh --jitconfig"),
+      length(split("run.sh", local.user_data)) == 2,
+      strcontains(local.user_data, "wait \"$${RUNNER_PID}\""),
       strcontains(local.user_data, "aws ssm delete-parameter --region \"$${REGION}\" --name \"/github/runners/github-runners/jit/lease/$${INSTANCE_ID}\""),
       strcontains(local.user_data, "sleep 600"),
       !strcontains(local.user_data, "terminate-instance-in-auto-scaling-group"),
