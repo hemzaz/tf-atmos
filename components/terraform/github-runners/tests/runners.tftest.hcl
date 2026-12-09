@@ -286,7 +286,7 @@ run "user_data_runs_one_checksummed_jit_runner_and_always_leaves" {
       strcontains(local.user_data, "JIT_PARAMETER=\"/github/runners/github-runners/jit/$${INSTANCE_ID}\""),
       strcontains(local.user_data, "aws ssm delete-parameter"),
       strcontains(local.user_data, "./run.sh --jitconfig"),
-      length(split("run.sh", local.user_data)) == 2,
+      length(split("\nsudo -u runner ./run.sh --jitconfig", local.user_data)) == 2,
       strcontains(local.user_data, "wait \"$${RUNNER_PID}\""),
       strcontains(local.user_data, "aws ssm delete-parameter --region \"$${REGION}\" --name \"/github/runners/github-runners/jit/lease/$${INSTANCE_ID}\""),
       strcontains(local.user_data, "sleep 600"),

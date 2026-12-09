@@ -288,4 +288,4 @@ jobs:
       # Defence in depth: the runner is single-use, but a reusable one must not keep the apply role's Atmos credentials.
       - name: Delete the Atmos credentials
         if: always()
-        run: rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/atmos"
+        run: rm -rf "${ATMOS_XDG_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}}/atmos"

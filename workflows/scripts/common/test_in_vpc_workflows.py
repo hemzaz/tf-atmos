@@ -56,7 +56,7 @@ class InVpcWorkflowTest(unittest.TestCase):
         last = job(self.in_vpc, "run").split("\n      - ")[-1]
         self.assertTrue(last.startswith("name: Delete the Atmos credentials\n"), last)
         self.assertIn("        if: always()\n", last)
-        self.assertIn('rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/atmos"', last)
+        self.assertIn('rm -rf "${ATMOS_XDG_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}}/atmos"', last)
         self.assertNotRegex(last, r"(?m)^\s*(env|continue-on-error):")
         self.assertNotIn("secrets.", last)
 
