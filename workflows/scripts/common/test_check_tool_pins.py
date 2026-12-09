@@ -32,10 +32,11 @@ workflows:
 
 
 class CheckToolPinsTest(unittest.TestCase):
-    def run_check(self, files, describe=None, atmos_on_path=False):
+    def run_check(self, files, describe=None, atmos_on_path=False, stacks=None, config=None, stderr="", ci=False):
         """Run main() on `files`. `describe` is the `atmos describe workflows` JSON Atmos would
         return (default: exactly what the line scan reads, so only the line scan is exercised);
-        atmos_on_path=True uses neither it nor the env seam."""
+        `stacks`/`config` are `atmos describe stacks`/`config` JSON (default: no pins), `stderr` its
+        warnings; atmos_on_path=True uses neither them nor the env seam; ci=True sets GITHUB_ACTIONS."""
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             for name, text in files.items():
@@ -53,10 +54,13 @@ class CheckToolPinsTest(unittest.TestCase):
                         wf: {"dependencies": {"tools": {t: v for t, (v, _) in pins.items()}}} for wf, pins in read.items()
                     }}
             seam = root / "describe.json"
-            seam.write_text(json.dumps(describe))
+            seam.write_text(json.dumps({"workflows": describe, "stacks": stacks or {}, "config": config or {}, "stderr": stderr}))
             env = {} if atmos_on_path else {check.DESCRIBE_ENV: str(seam)}
             err = io.StringIO()
             with mock.patch.dict(os.environ, env), mock.patch.object(check.shutil, "which", return_value=None):
+                os.environ.pop("GITHUB_ACTIONS", None)  # CI runs these tests; patch.dict restores it
+                if ci:
+                    os.environ["GITHUB_ACTIONS"] = "true"
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                     rc = check.main(["check-tool-pins.py", str(root)])
             return rc, err.getvalue()
@@ -218,6 +222,42 @@ class CheckToolPinsTest(unittest.TestCase):
                 rc, err = self.run_check({"stacks/a.yaml": f"components:\n  x:\n    dependencies: {tail}\n"})
                 self.assertEqual(rc, 1)
                 self.assertIn("write dependencies as a block", err)
+
+    def test_stack_pin_atmos_resolves_joins_the_pool(self):
+        stack = lambda tools: {"s": {"components": {"terraform": {"c": {"dependencies": {"tools": tools}}}}}}
+        rc, err = self.run_check({"workflows/lint.yaml": WORKFLOW}, stacks=stack({"terraform": "1.16.4"}))
+        self.assertEqual(rc, 1)
+        self.assertIn("terraform is pinned to 2 versions", err)
+        self.assertIn("1.16.4: atmos describe stacks (1x, e.g. s/components/terraform/c)", err)
+        # a tool only Atmos sees (hidden behind an anchor) still makes its mentions count
+        files = {"workflows/lint.yaml": WORKFLOW, "README.md": "Install jq 1.8.1.\n"}
+        rc, err = self.run_check(files, stacks=stack({"jqlang/jq": "1.8.2"}))
+        self.assertEqual(rc, 1)
+        self.assertIn("jq is pinned to 2 versions", err)
+        self.assertIn("1.8.1: README.md:1", err)
+        rc, err = self.run_check({"workflows/lint.yaml": WORKFLOW}, stacks=stack({"terraform": "latest"}))
+        self.assertEqual(rc, 1)
+        self.assertIn("'latest' is not an exact x.y.z pin", err)
+
+    def test_command_pin_atmos_resolves_joins_the_pool(self):
+        config = {"commands": [{"name": "sweep", "dependencies": {"tools": {"hashicorp/terraform": "1.16.2"}}}]}
+        rc, err = self.run_check({"workflows/lint.yaml": WORKFLOW}, config=config)
+        self.assertEqual(rc, 1)
+        self.assertIn("1.16.2: atmos describe config (1x, e.g. commands[0])", err)
+        agreeing = {"commands": [{"name": "sweep", "dependencies": {"tools": {"hashicorp/terraform": "1.16.3"}}}]}
+        self.assertEqual(self.run_check({"workflows/lint.yaml": WORKFLOW}, config=agreeing), (0, ""))
+
+    def test_seam_is_refused_in_ci(self):
+        rc, err = self.run_check({"workflows/lint.yaml": WORKFLOW}, ci=True)
+        self.assertEqual(rc, 1)
+        self.assertIn(f"{check.DESCRIBE_ENV} is a test-only seam and is refused in CI", err)
+
+    def test_workflow_file_atmos_skips_fails_once(self):
+        warning = ' WARN  Skipping invalid workflow file file=lint.yaml error="yaml: line 1: did not find expected key"'
+        rc, err = self.run_check({"workflows/lint.yaml": WORKFLOW}, describe={}, stderr=warning)
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.count("check-tool-pins:"), 1, err)
+        self.assertIn("workflows/lint.yaml: Atmos skipped this file (WARN  Skipping invalid workflow file", err)
 
     def test_no_declarations_fails(self):
         rc, err = self.run_check({"README.md": "nothing\n"})
