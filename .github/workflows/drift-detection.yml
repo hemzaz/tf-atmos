@@ -150,7 +150,7 @@ jobs:
           components="$(python3 workflows/scripts/common/ci-components.py --stack "$STACK")" || exit 1
           [ -n "$components" ] || echo "::warning title=No instances::$STACK lists no instances to plan"
           # A random delimiter: the list's own text cannot end the output early.
-          delim="EOF_COMPONENTS_$RANDOM$RANDOM$RANDOM$RANDOM"
+          delim="EOF_COMPONENTS_$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
           {
             echo "list<<$delim"
             echo "$components"

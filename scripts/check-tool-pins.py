@@ -25,7 +25,9 @@ a declared tool with a version in MENTION_GLOBS must match: `tool: "x.y.z"` (any
 quotes), `tool@`, `tool==`, `tool=`, `tool-x.y.z`, `TOOL_VERSION: x.y.z` (`TF_VERSION`
 for terraform), and prose such as `Terraform 1.5.7`, which counts as a pin. A leading
 `v` and an owner prefix (`hashicorp/`) are ignored.
-Out of scope: constraints and two-part versions (`~> 1.16`), `.tf` files, nested docs.
+Out of scope: constraints and two-part versions (`~> 1.16`), nested docs, vendored components
+(vendor.yaml targets), Cloud Posse's context.tf copy, and `.tf` files other than
+components/terraform/*/*.tf.
 
 Usage: check-tool-pins.py [ROOT]. Exit 0 when each tool has one version, else 1. Stdlib only.
 """
@@ -53,6 +55,7 @@ MENTION_GLOBS = DECLARING_GLOBS + (
     "scripts/*.sh",
     "workflows/scripts/**/*.sh",
     "Makefile",
+    "components/terraform/*/*.tf",  # house modules only: vendored ones (vendor.yaml) and Cloud Posse's context.tf are skipped
 )
 
 # pre-commit's yamllint is the release go-yamllint (wasm) builds; `tf` only as TF_VERSION.
@@ -178,8 +181,12 @@ def mention_pattern(names):
 
 def collect(root, resolved_pins):
     """{tool: {version: [location, ...]}} over every declaration and mention, plus `resolved_pins`."""
+    vendor = root / "vendor.yaml"
+    vendored = set(re.findall(r"^\s*-\s*[\"']?(components/terraform/[\w.-]+)", vendor.read_text(encoding="utf-8"), re.M)) if vendor.is_file() else set()
+
     def paths(globs):
-        return [p for g in globs for p in sorted(root.glob(g)) if p.is_file()]
+        return [p for g in globs for p in sorted(root.glob(g))
+                if p.is_file() and p.relative_to(root).parent.as_posix() not in vendored and p.name != "context.tf"]
 
     files = {p: p.read_text(encoding="utf-8").splitlines() for p in paths(MENTION_GLOBS)}
     declared = set()
