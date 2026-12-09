@@ -222,6 +222,18 @@ class NullLabelParityTest(unittest.TestCase):
         self.assertEqual(ci_apply_role_arn.role_name(ci(label_order=[])), "ue1-prod-ci-apply")
 
 
+class RegionPatternTest(unittest.TestCase):
+    def test_accepts_regions_with_multi_digit_numbers(self):
+        for region in ("us-east-1", "eu-west-10", "ap-southeast-12", "us-gov-west-1"):
+            with self.subTest(region=region):
+                self.assertTrue(ci_apply_role_arn.REGION.match(region))
+
+    def test_rejects_malformed_regions(self):
+        for region in ("us-east-", "us-east", "us_east_1", "US-east-1", "us-east-1x", "x us-east-1", "us-east-1\n", "-1"):
+            with self.subTest(region=region):
+                self.assertIsNone(ci_apply_role_arn.REGION.match(region))
+
+
 class PlanRoleArnTest(unittest.TestCase):
     def test_arn_is_the_stack_accounts_plan_role(self):
         # Each stack's own account and name: staging no longer plans with dev's role.

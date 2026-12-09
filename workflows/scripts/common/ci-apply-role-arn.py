@@ -45,7 +45,7 @@ import sys
 # null-label id it names the role with when use_fullname is true: a longer id is truncated and hashed.
 MAX_ROLE_NAME = 64
 ARN = re.compile(r"arn:aws:iam::\d{12}:role/[\w+=,.@-]{1,%d}" % MAX_ROLE_NAME)
-REGION = re.compile(r"[a-z]{2}(-[a-z]+)+-\d")
+REGION = re.compile(r"\A[a-z]{2}(-[a-z]+)+-\d+\Z")
 KINDS = ("plan", "apply")
 # kind -> the stack's aws-iam-role instance (stacks/catalog/aws-iam-role/ci.yaml)
 INSTANCES = {kind: f"aws-iam-role/ci-{kind}" for kind in KINDS}

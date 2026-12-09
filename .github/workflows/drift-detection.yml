@@ -148,10 +148,13 @@ jobs:
           STACK: ${{ matrix.stack }}
         run: |
           components="$(python3 workflows/scripts/common/ci-components.py --stack "$STACK")" || exit 1
+          [ -n "$components" ] || echo "::warning title=No instances::$STACK lists no instances to plan"
+          # A random delimiter: the list's own text cannot end the output early.
+          delim="EOF_COMPONENTS_$RANDOM$RANDOM$RANDOM$RANDOM"
           {
-            echo "list<<EOF_COMPONENTS"
+            echo "list<<$delim"
             echo "$components"
-            echo "EOF_COMPONENTS"
+            echo "$delim"
           } >> "$GITHUB_OUTPUT"
       # A READ-only state role (stacks/orgs/fnx/_defaults.yaml: the prod one
       # for prod stacks), hence -lock=false: it cannot write a .tflock object.

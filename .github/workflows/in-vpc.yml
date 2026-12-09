@@ -32,7 +32,9 @@
 # trusts only the default branch's OIDC subject and is the cluster admin.
 # Every mode (plan, drift, deploy) uses the apply role: plans refresh Helm
 # releases whose state is in cluster Secrets; ci-plan's AmazonEKSViewPolicy
-# can't read Secrets (owner 2026-11-29). The plan role also trusts pull
+# can't read Secrets (owner 2026-11-29). AmazonEKSSecretReaderPolicy and
+# AmazonEKSAdminViewPolicy exist but must NOT be granted to ci-plan, because it
+# trusts pull requests. The plan role also trusts pull
 # requests, so a pull request gets a ::notice:: from terraform-ci.yml instead
 # of an in-VPC plan. (Hosted dispatched plans use the plan role: terraform-cd.yml.)
 #
