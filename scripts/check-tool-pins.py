@@ -10,9 +10,14 @@ The line scan below only finds the pins and their line numbers. For workflows/*.
 cross-checked against `atmos describe workflows --format json -o all`, where Atmos's own YAML
 parse has already resolved anchors, aliases and merge keys: per workflow, the (tool, version)
 pairs read from the file must equal what Atmos resolves, else the check fails naming the
-workflow, the tool and both values. Atmos must be on PATH (it is under `atmos workflow lint`
-and in CI's ghcr.io/cloudposse/atmos image); for unit tests and offline use,
-CHECK_TOOL_PINS_DESCRIBE_JSON=<file> names a saved copy of that command's output.
+workflow, the tool and both values; a workflow file Atmos skips (invalid YAML) fails once, with
+Atmos's warning. The pins Atmos resolves for stacks/** (`atmos describe stacks --sections
+dependencies --process-functions=false`, after imports, inheritance, anchors and merge keys) and
+for atmos.yaml commands (`atmos describe config`) join the repo-wide pool below, so a pin the line
+scan cannot see still has to agree with every other copy. Atmos must be on PATH (it is under
+`atmos workflow lint` and in CI's ghcr.io/cloudposse/atmos image). For unit tests only,
+CHECK_TOOL_PINS_DESCRIBE_JSON=<file> names saved output: {"workflows", "stacks", "config": the
+JSON of each command, "stderr": its warnings}; it is refused when GITHUB_ACTIONS=true.
 
 Each `dependencies.tools` entry under atmos.yaml, workflows/ and stacks/ declares a
 tool (block or flow style; anything but an exact `x.y.z` pin fails). Every mention of
@@ -34,6 +39,11 @@ import subprocess
 import sys
 
 DESCRIBE_ENV = "CHECK_TOOL_PINS_DESCRIBE_JSON"
+DESCRIBE = {
+    "workflows": ("describe", "workflows", "--format", "json", "-o", "all"),
+    "stacks": ("describe", "stacks", "--sections", "dependencies", "--process-functions=false", "--format", "json"),
+    "config": ("describe", "config", "--format", "json"),
+}
 DECLARING_GLOBS = ("atmos.yaml", "workflows/*.yaml", "stacks/**/*.yaml")
 MENTION_GLOBS = DECLARING_GLOBS + (
     ".github/workflows/*.yml",
@@ -166,8 +176,8 @@ def mention_pattern(names):
     )
 
 
-def collect(root):
-    """{tool: {version: [location, ...]}} over every declaration and mention."""
+def collect(root, resolved_pins):
+    """{tool: {version: [location, ...]}} over every declaration and mention, plus `resolved_pins`."""
     def paths(globs):
         return [p for g in globs for p in sorted(root.glob(g)) if p.is_file()]
 
@@ -178,8 +188,9 @@ def collect(root):
             declared |= {tool for tool, _, _ in declarations(files[path])}
         except PinError as err:
             raise PinError(f"{path.relative_to(root)}:{err}") from None
+    declared |= resolved_pins.keys()
     names = declared | {alias for alias, tool in ALIASES.items() if tool in declared}
-    pins = {}
+    pins = {tool: {v: list(at) for v, at in versions.items()} for tool, versions in resolved_pins.items()}
     if not names:
         return pins
     pattern = mention_pattern(names)
@@ -194,26 +205,66 @@ def collect(root):
 
 
 def atmos_resolved(root):
-    """`atmos describe workflows` output: {file: {"workflows": {name: {"dependencies": ...}}}}."""
+    """{"workflows"|"stacks"|"config": that `atmos describe` command's JSON, "stderr": its warnings}."""
     saved = os.environ.get(DESCRIBE_ENV)
     if saved:
-        return json.loads(pathlib.Path(saved).read_text(encoding="utf-8"))
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            raise PinError(
+                f"{DESCRIBE_ENV} is a test-only seam and is refused in CI (GITHUB_ACTIONS=true): unset it so "
+                "the pins are cross-checked against Atmos itself"
+            )
+        data = json.loads(pathlib.Path(saved).read_text(encoding="utf-8"))
+        missing = sorted(DESCRIBE.keys() - data.keys())
+        if missing:
+            raise PinError(f"{DESCRIBE_ENV} file {saved} lacks {', '.join(missing)}")
+        return {"stderr": "", **data}
     if not shutil.which("atmos"):
         raise PinError(
             "atmos is not on PATH, so the pins cannot be cross-checked against Atmos's own parse; run this "
-            f"under `atmos workflow lint -f lint` (or in the ghcr.io/cloudposse/atmos image), or set {DESCRIBE_ENV} "
-            "to a file holding `atmos describe workflows --format json -o all`"
+            f"under `atmos workflow lint -f lint` (or in the ghcr.io/cloudposse/atmos image); {DESCRIBE_ENV} "
+            "is for unit tests only"
         )
-    done = subprocess.run(
-        ["atmos", "describe", "workflows", "--format", "json", "-o", "all"],
-        cwd=root, capture_output=True, text=True, check=False,
-    )
-    if done.returncode:
-        raise PinError(f"`atmos describe workflows` failed ({done.returncode}): {done.stderr.strip()}")
-    return json.loads(done.stdout)
+    out = {"stderr": ""}
+    for key, args in DESCRIBE.items():
+        done = subprocess.run(["atmos", *args], cwd=root, capture_output=True, text=True, check=False)
+        if done.returncode:
+            raise PinError(f"`atmos {' '.join(args)}` failed ({done.returncode}): {done.stderr.strip()}")
+        out[key], out["stderr"] = json.loads(done.stdout), out["stderr"] + done.stderr
+    return out
 
 
-def cross_check(root, resolved):
+def tool_maps(node, where=""):
+    """(path, dependencies.tools) for every `dependencies.tools` anywhere in a describe output."""
+    if isinstance(node, dict):
+        deps = node.get("dependencies")
+        if isinstance(deps, dict) and deps.get("tools") is not None:
+            yield where, deps["tools"]
+        for key, value in node.items():
+            yield from tool_maps(value, f"{where}/{key}" if where else str(key))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from tool_maps(value, f"{where}[{index}]")
+
+
+def resolved_pins(resolved):
+    """{tool: {version: [location]}} for the pins Atmos resolves in stacks and atmos.yaml commands."""
+    found = {}
+    for source in ("stacks", "config"):
+        for where, tools in tool_maps(resolved[source]):
+            if not isinstance(tools, dict):
+                raise PinError(f"atmos describe {source}: {where}: dependencies.tools is not a tool: version mapping")
+            for tool, version in tools.items():
+                if not re.fullmatch(VERSION, str(version)):
+                    raise PinError(f"atmos describe {source}: {where}: {tool} {version!r} is not an exact x.y.z pin")
+                at = found.setdefault(short(tool), {}).setdefault(str(version).removeprefix("v"), {})
+                at.setdefault(source, []).append(where)
+    return {
+        tool: {v: [f"atmos describe {s} ({len(w)}x, e.g. {w[0]})" for s, w in at.items()] for v, at in versions.items()}
+        for tool, versions in found.items()
+    }
+
+
+def cross_check(root, resolved, stderr=""):
     """Messages for each workflow whose pins the line scan reads differently from Atmos."""
     scanned = {}
     for path in sorted(root.glob("workflows/*.yaml")):
@@ -223,6 +274,13 @@ def cross_check(root, resolved):
         scanned[path.name] = per_workflow
     problems = []
     for name in sorted(scanned.keys() | resolved.keys()):
+        if name in scanned and name not in resolved:
+            warning = next((line.strip() for line in stderr.splitlines() if name in line), "")
+            problems.append(
+                f"workflows/{name}: Atmos skipped this file ({warning or 'absent from `atmos describe workflows`'}), "
+                "so none of its workflows can run; fix it until `atmos describe workflows -o all` lists it"
+            )
+            continue
         atmos_workflows = (resolved.get(name) or {}).get("workflows") or {}
         for workflow in sorted(scanned.get(name, {}).keys() | atmos_workflows.keys()):
             read = scanned.get(name, {}).get(workflow, {})
@@ -245,8 +303,9 @@ def cross_check(root, resolved):
 def main(argv):
     root = pathlib.Path(argv[1] if len(argv) > 1 else ".").resolve()
     try:
-        pins = collect(root)
-        problems = cross_check(root, atmos_resolved(root))
+        resolved = atmos_resolved(root)
+        pins = collect(root, resolved_pins(resolved))
+        problems = cross_check(root, resolved["workflows"], resolved["stderr"])
     except (PinError, json.JSONDecodeError, OSError) as err:
         print(f"check-tool-pins: {err}", file=sys.stderr)
         return 1
