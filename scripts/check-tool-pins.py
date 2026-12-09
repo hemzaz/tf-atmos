@@ -26,12 +26,13 @@ quotes), `tool@`, `tool==`, `tool=`, `tool-x.y.z`, `TOOL_VERSION: x.y.z` (`TF_VE
 for terraform), and prose such as `Terraform 1.5.7`, which counts as a pin. A leading
 `v` and an owner prefix (`hashicorp/`) are ignored.
 Out of scope: constraints and two-part versions (`~> 1.16`), nested docs, vendored components
-(vendor.yaml targets), Cloud Posse's context.tf copy, and `.tf` files other than
+(vendor.yaml targets, except their `*_override.tf` house files), Cloud Posse's context.tf copy, and `.tf` files other than
 components/terraform/*/*.tf.
 
 Usage: check-tool-pins.py [ROOT]. Exit 0 when each tool has one version, else 1. Stdlib only.
 """
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -179,14 +180,28 @@ def mention_pattern(names):
     )
 
 
+def vendored_dirs(root):
+    """The components/terraform/* dirs vendor.yaml targets, as `check-vendor.py --list` reads them."""
+    manifest = root / "vendor.yaml"
+    if not manifest.is_file():
+        return set()
+    spec = importlib.util.spec_from_file_location("check_vendor", pathlib.Path(__file__).with_name("check-vendor.py"))
+    vendor = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vendor)
+    try:
+        sources = vendor.sources(vendor.load_yaml(str(manifest)))
+    except vendor.ToolError as err:
+        raise PinError(str(err)) from None
+    return {t for t in (s["targets"][0] for s in sources) if t.startswith("components/terraform/")}
+
+
 def collect(root, resolved_pins):
     """{tool: {version: [location, ...]}} over every declaration and mention, plus `resolved_pins`."""
-    vendor = root / "vendor.yaml"
-    vendored = set(re.findall(r"^\s*-\s*[\"']?(components/terraform/[\w.-]+)", vendor.read_text(encoding="utf-8"), re.M)) if vendor.is_file() else set()
+    vendored = vendored_dirs(root)
 
     def paths(globs):
-        return [p for g in globs for p in sorted(root.glob(g))
-                if p.is_file() and p.relative_to(root).parent.as_posix() not in vendored and p.name != "context.tf"]
+        return [p for g in globs for p in sorted(root.glob(g)) if p.is_file() and p.name != "context.tf"
+                and (p.name.endswith("_override.tf") or p.relative_to(root).parent.as_posix() not in vendored)]
 
     files = {p: p.read_text(encoding="utf-8").splitlines() for p in paths(MENTION_GLOBS)}
     declared = set()

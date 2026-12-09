@@ -272,6 +272,13 @@ class CheckToolPinsTest(unittest.TestCase):
             "components/terraform/h/context.tf": stale,
         })
         self.assertEqual((rc, err), (0, ""))
+        rc, err = self.run_check({
+            "workflows/lint.yaml": WORKFLOW,
+            "vendor.yaml": vendor,
+            "components/terraform/v/x_override.tf": stale,
+        })
+        self.assertEqual(rc, 1)
+        self.assertIn("1.16.2: components/terraform/v/x_override.tf:1", err)
 
     def test_no_declarations_fails(self):
         rc, err = self.run_check({"README.md": "nothing\n"})
