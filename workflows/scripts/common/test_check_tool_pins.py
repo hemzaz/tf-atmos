@@ -259,6 +259,27 @@ class CheckToolPinsTest(unittest.TestCase):
         self.assertEqual(err.count("check-tool-pins:"), 1, err)
         self.assertIn("workflows/lint.yaml: Atmos skipped this file (WARN  Skipping invalid workflow file", err)
 
+    def test_house_tf_mention_is_checked_but_vendored_and_context_are_not(self):
+        stale = "# Terraform 1.16.2 parses it\n"
+        vendor = "spec:\n  sources:\n    - component: v\n      targets:\n        - \"components/terraform/v\"\n"
+        rc, err = self.run_check({"workflows/lint.yaml": WORKFLOW, "components/terraform/h/main.tf": stale})
+        self.assertEqual(rc, 1)
+        self.assertIn("1.16.2: components/terraform/h/main.tf:1", err)
+        rc, err = self.run_check({
+            "workflows/lint.yaml": WORKFLOW,
+            "vendor.yaml": vendor,
+            "components/terraform/v/main.tf": stale,
+            "components/terraform/h/context.tf": stale,
+        })
+        self.assertEqual((rc, err), (0, ""))
+        rc, err = self.run_check({
+            "workflows/lint.yaml": WORKFLOW,
+            "vendor.yaml": vendor,
+            "components/terraform/v/x_override.tf": stale,
+        })
+        self.assertEqual(rc, 1)
+        self.assertIn("1.16.2: components/terraform/v/x_override.tf:1", err)
+
     def test_no_declarations_fails(self):
         rc, err = self.run_check({"README.md": "nothing\n"})
         self.assertEqual(rc, 1)
