@@ -145,6 +145,13 @@ workflows:
               set -eu
               python3 -m unittest workflows/scripts/common/test_check_tool_pins.py
               python3 scripts/check-tool-pins.py
+          # Same gate as the detect-secrets pre-commit hook, single-sourced from it (rev,
+          # exclude): a finding not in the audited .secrets.baseline fails, printing only
+          # file:line (never the value); a moved line passes. The Atmos toolchain has no
+          # detect-secrets, so the script pip-installs it into a cached venv.
+          - name: detect-secrets
+            type: shell
+            command: python3 scripts/check-detect-secrets.py
           # A !terraform.state/!terraform.output read in a catalog instance file
           # (stacks/catalog/<c>/<i>[-flavor].yaml, Wave C1) that a stack file
           # replaces: set the value in the catalog file, never over the read.
