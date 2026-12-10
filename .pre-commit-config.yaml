@@ -5,8 +5,9 @@
 # workflows in workflows/lint.yaml. terraform_fmt, yamllint, atmos validate
 # stacks and the HCL parse guard are the cheap, file-scoped part of it, with
 # CI's own flags. The other commit-stage hooks (file hygiene, check-yaml/json,
-# detect-secrets, flake8 E9/F, bandit, shellcheck errors) are local-only: CI
-# does not run them yet. The heavy parts (tflint over every component and
+# flake8 E9/F, bandit, shellcheck errors) are local-only: CI does not run them
+# yet. detect-secrets is not: lint's detect-secrets step runs it in CI against
+# the same baseline and reads this hook's `exclude:` (keep rev and its pin in sync). The heavy parts (tflint over every component and
 # stack, checkov over components/terraform) are manual-stage hooks that run
 # the CI commands themselves:
 #

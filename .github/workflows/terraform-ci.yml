@@ -195,12 +195,13 @@ jobs:
       # The Atmos image has no make; lint's scaffold-stack-reader step runs the
       # Makefile's onboard recipes with hostile values and fails without it in
       # CI. Distro package, as for shellcheck in actionlint (Debian; apk fallback).
-      - name: Install make
+      # pip + venv: lint's detect-secrets step pip-installs its pinned tool.
+      - name: Install make and pip
         run: |
           if command -v apt-get >/dev/null; then
-            apt-get update -qq && apt-get install -y -qq --no-install-recommends make
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends make python3-pip python3-venv
           else
-            apk add --no-cache make
+            apk add --no-cache make py3-pip
           fi
       # check-vendor re-pulls the vendored components only when this change
       # touches them (workflows/lint.yaml); git needs the safe.directory entry

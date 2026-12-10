@@ -145,6 +145,24 @@ workflows:
               set -eu
               python3 -m unittest workflows/scripts/common/test_check_tool_pins.py
               python3 scripts/check-tool-pins.py
+          # Same gate as the detect-secrets pre-commit hook: every tracked file against
+          # the audited .secrets.baseline; a new unaudited secret fails, printing only
+          # file:line (never the value). The Atmos toolchain has no detect-secrets, so it
+          # is pip-installed at the one pin below (keep .pre-commit-config.yaml's rev on
+          # it). The exclude is read from that hook's `exclude:` so it has one source.
+          - name: detect-secrets
+            type: shell
+            command: | # pragma: allowlist secret (the pip pin "detect-secrets==x" reads as a keyword)
+              set -eu
+              pin=1.5.0
+              venv="${DETECT_SECRETS_VENV:-${TMPDIR:-/tmp}/tf-atmos-detect-secrets-$pin}"
+              if [ ! -x "$venv/bin/detect-secrets-hook" ]; then
+                python3 -m venv "$venv"
+                "$venv/bin/pip" install --quiet "detect-secrets==$pin"
+              fi
+              exclude=$(grep -A6 'id: detect-secrets' .pre-commit-config.yaml | sed -n "s/^ *exclude: '\(.*\)'\$/\1/p")
+              [ -n "$exclude" ] || { echo "detect-secrets: no exclude found in .pre-commit-config.yaml" >&2; exit 1; }
+              git ls-files -z | xargs -0 "$venv/bin/detect-secrets-hook" --baseline .secrets.baseline --exclude-files "$exclude"
           # A !terraform.state/!terraform.output read in a catalog instance file
           # (stacks/catalog/<c>/<i>[-flavor].yaml, Wave C1) that a stack file
           # replaces: set the value in the catalog file, never over the read.
